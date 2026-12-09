@@ -4,13 +4,14 @@ Instructions for coding agents working in this repository and integrating `@webf
 
 ## Repository layout
 
-- `src/core.ts` — `@webflare/payload-block-slots/core`: framework-free tree types, `getSlotNames`, `validateBlockTree`, `buildBlockTree`.
+- `src/core.ts` — `@webflare/payload-block-slots/core`: framework-free tree types, `getSlotNames`, `getDeclaredSlotLabels`, `resolveSlotLabel`, `validateBlockTree`, `buildBlockTree`.
 - `src/index.ts` — `@webflare/payload-block-slots`: `blockSlotsPlugin`, pure Payload config transformation, type re-exports, `translations` export.
 - `src/hooks.ts` — `emptyToNull`, duplication remapping hooks (`rememberBlockIds`, `rewriteDuplicatedParents`), collection/global `beforeValidate` tree validator.
 - `src/translations.ts` — `en` and `de` strings under namespace `plugin-block-slots`.
 - `src/client/index.ts` — `@webflare/payload-block-slots/client` (`'use client'`), exports `BlockTree`.
 - `src/client/BlockTree.tsx` — admin drag-and-drop tree component (`@dnd-kit/core`, `@payloadcms/ui`).
-- `src/client/tree.ts` — pure admin tree helpers (`buildAdminBlockTree`, `canDropBlock`, `planBlockMove`).
+- `src/client/tree.ts` — pure admin tree helpers (`buildAdminBlockTree`, `canDropBlock`, `planBlockMove`, `planBlockDuplicate`).
+  - Tree cards provide a "Duplicate with children" action backed by `planBlockDuplicate` (copies a container with all descendants, fresh IDs, remapped `parent` references, preserved order). Payload's native blocks-field row "Duplicate" copies only the single block (a plugin cannot intercept it); whole-document duplication remaps all parents via `beforeDuplicate` → `beforeValidate`.
 - `test/core.test.ts`, `test/tree.test.ts`, `test/plugin.test.ts` — Bun unit tests.
 - `.agents/skills/integrate-block-slots/SKILL.md` — step-by-step skill for integrating the plugin into a Payload app.
 

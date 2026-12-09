@@ -12,6 +12,7 @@ import {
 } from 'payload'
 import {
   getSlotNames,
+  resolveSlotLabel,
   validateBlockTree,
   type BlockSlotRegistry,
   type BlockTreeError,
@@ -104,13 +105,8 @@ const getSlotLabel = (
   registry: BlockSlotRegistry,
   parentBlockType: string | undefined,
   slot: string | undefined,
-): string => {
-  const name = slot ?? ''
-  if (!parentBlockType || !name || !Object.hasOwn(registry, parentBlockType)) return name
-  const slots = registry[parentBlockType]?.slots
-  const label = slots && Object.hasOwn(slots, name) ? slots[name]?.label : undefined
-  return label ? getTranslation(label, req.i18n as I18nClient) : name
-}
+): string =>
+  resolveSlotLabel(registry, parentBlockType, slot, (label) => getTranslation(label, req.i18n as I18nClient))
 
 const formatBlockTreeError = (
   req: PayloadRequest,

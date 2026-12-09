@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'bun:test'
 import {
   buildBlockTree,
+  getDeclaredSlotLabels,
   getSlotNames,
+  resolveSlotLabel,
   validateBlockTree,
   type BlockSlotRegistry,
   type BlockTreeItem,
+  type StaticLabel,
 } from '../src/core.js'
 
 const registry: BlockSlotRegistry = {
@@ -23,6 +26,71 @@ describe('getSlotNames', () => {
     expect(getSlotNames(registry, 'toString')).toEqual([])
     expect(getSlotNames(registry, 'constructor')).toEqual([])
     expect(getSlotNames(registry, '__proto__')).toEqual([])
+  })
+})
+
+describe('getDeclaredSlotLabels and resolveSlotLabel', () => {
+  const labeledRegistry: BlockSlotRegistry = {
+    columns: {
+      slots: {
+        left: { label: { en: 'Left', de: 'Links' } },
+        right: { label: { en: 'Right', de: 'Rechts' } },
+        shared: { label: { en: 'Body', de: 'Inhalt' } },
+        unlabeled: {},
+      },
+    },
+    split: {
+      slots: {
+        right: { label: { en: 'Right', de: 'Rechts' } },
+        shared: { label: { en: 'Body', de: 'Hauptbereich' } },
+        emptyLabel: { label: '' },
+      },
+    },
+    stack: {
+      slots: {
+        left: {},
+      },
+    },
+  }
+
+  const translateDe = (label: StaticLabel): string => (typeof label === 'string' ? label : (label.de ?? label.en ?? ''))
+  const translateEn = (label: StaticLabel): string => (typeof label === 'string' ? label : (label.en ?? ''))
+
+  it('returns labels of every block declaring a slot with a label and stays prototype-safe', () => {
+    expect(getDeclaredSlotLabels(labeledRegistry, 'left')).toEqual([{ en: 'Left', de: 'Links' }])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'right')).toEqual([
+      { en: 'Right', de: 'Rechts' },
+      { en: 'Right', de: 'Rechts' },
+    ])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'unlabeled')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'emptyLabel')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'unknown')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, '')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'toString')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, 'constructor')).toEqual([])
+    expect(getDeclaredSlotLabels(labeledRegistry, '__proto__')).toEqual([])
+  })
+
+  it('resolves unique labels when parent block type is unknown and preserves raw key on conflict or unknown slot', () => {
+    // Known parent + known slot => label; unknown slot on parent => raw key even if another block declares it
+    expect(resolveSlotLabel(labeledRegistry, 'columns', 'right', translateDe)).toBe('Rechts')
+    expect(resolveSlotLabel(labeledRegistry, 'columns', 'unlabeled', translateDe)).toBe('unlabeled')
+    expect(resolveSlotLabel(labeledRegistry, 'stack', 'right', translateDe)).toBe('right')
+    expect(resolveSlotLabel(labeledRegistry, 'columns', 'toString', translateDe)).toBe('toString')
+
+    // Unknown parent: unique translated label across one or more blocks
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'left', translateDe)).toBe('Links')
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'right', translateDe)).toBe('Rechts')
+
+    // Unknown parent: agrees in en ("Body"), conflicts in de ("Inhalt" vs "Hauptbereich")
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'shared', translateEn)).toBe('Body')
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'shared', translateDe)).toBe('shared')
+
+    // Unknown parent: undeclared, unlabeled, empty or prototype keys fall back to raw key
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'unlabeled', translateDe)).toBe('unlabeled')
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'missing', translateDe)).toBe('missing')
+    expect(resolveSlotLabel(labeledRegistry, undefined, 'toString', translateDe)).toBe('toString')
+    expect(resolveSlotLabel(labeledRegistry, undefined, undefined, translateDe)).toBe('')
   })
 })
 
@@ -163,26 +231,40 @@ describe('validateBlockTree', () => {
     ])
   })
 
-  it('rejects self-cycles, multi-node cycles and chains leading into a cycle', () => {
+  it('flags only cycle members for self-cycles, 2-cycles, 3-cycles and chains entering a cycle', () => {
     expect(validateBlockTree([{ id: 'a', blockType: 'columns', parent: 'a', slot: 'left' }], registry)).toEqual([
       { index: 0, code: 'cycle', blockType: 'columns', parent: 'a', slot: 'left' },
     ])
 
-    const errors = validateBlockTree(
-      [
-        { id: 'a', blockType: 'columns', parent: 'c', slot: 'left' },
-        { id: 'b', blockType: 'stack', parent: 'a', slot: 'left' },
-        { id: 'c', blockType: 'columns', parent: 'b', slot: 'content' },
-        { id: 'd', blockType: 'richText', parent: 'a', slot: 'right' },
-      ],
-      registry,
-    )
-    expect(errors.map((e) => [e.index, e.code])).toEqual([
+    // Two-block cycle flags exactly A and B, not descendant D or an idless child
+    const twoCycleBlocks: BlockTreeItem[] = [
+      { id: 'top', blockType: 'richText' },
+      { id: 'a', blockType: 'columns', parent: 'b', slot: 'left' },
+      { id: 'b', blockType: 'columns', parent: 'a', slot: 'left' },
+      { id: 'd', blockType: 'richText', parent: 'a', slot: 'right' },
+      { blockType: 'richText', parent: 'b', slot: 'right' },
+    ]
+    expect(validateBlockTree(twoCycleBlocks, registry).map((e) => [e.index, e.code])).toEqual([
+      [1, 'cycle'],
+      [2, 'cycle'],
+    ])
+    expect(buildBlockTree(twoCycleBlocks, registry).map((n) => n.block.id)).toEqual(['top'])
+
+    // 3-cycle with a multi-hop chain entering from outside flags only the 3 cycle members
+    const threeCycleWithChain: BlockTreeItem[] = [
+      { id: 'a', blockType: 'columns', parent: 'c', slot: 'left' },
+      { id: 'b', blockType: 'stack', parent: 'a', slot: 'left' },
+      { id: 'c', blockType: 'columns', parent: 'b', slot: 'content' },
+      { id: 'd', blockType: 'stack', parent: 'a', slot: 'right' },
+      { id: 'e', blockType: 'richText', parent: 'd', slot: 'content' },
+      { id: 'top', blockType: 'banner' },
+    ]
+    expect(validateBlockTree(threeCycleWithChain, registry).map((e) => [e.index, e.code])).toEqual([
       [0, 'cycle'],
       [1, 'cycle'],
       [2, 'cycle'],
-      [3, 'cycle'],
     ])
+    expect(buildBlockTree(threeCycleWithChain, registry).map((n) => n.block.id)).toEqual(['top'])
   })
 })
 

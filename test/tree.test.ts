@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'bun:test'
-import { validateBlockTree, type BlockSlotRegistry, type BlockTreeItem } from '../src/core.js'
+import {
+  buildBlockTree,
+  validateBlockTree,
+  type BlockSlotRegistry,
+  type BlockTreeItem,
+  type BlockTreeNode,
+} from '../src/core.js'
 import {
   buildAdminBlockTree,
   canDropBlock,
+  planBlockDuplicate,
   planBlockMove,
+  type BlockDuplicatePlan,
   type DropTarget,
   type TreeRow,
 } from '../src/client/tree.js'
@@ -200,5 +208,265 @@ describe('buildAdminBlockTree', () => {
       [3, 'parentNotFound'],
       [6, 'slotOnly'],
     ])
+  })
+
+  it('detaches cycle members and their descendants while flagging only cycle members', () => {
+    const blocks: BlockTreeItem[] = [
+      { id: 'c1', blockType: 'columns' },
+      { id: 'a', blockType: 'columns', parent: 'b', slot: 'left' },
+      { id: 'b', blockType: 'columns', parent: 'a', slot: 'left' },
+      { id: 'd', blockType: 'stack', parent: 'a', slot: 'right' },
+      { id: 'e', blockType: 'richText', parent: 'd', slot: 'content' },
+    ]
+    const tree = buildAdminBlockTree(toRows(blocks), registry)
+    expect(tree.roots.map((n) => n.block.id)).toEqual(['c1'])
+    expect(tree.detached.map((row) => row.id)).toEqual(['a', 'b', 'd', 'e'])
+    expect(tree.errors.map((e) => [e.index, e.code])).toEqual([
+      [1, 'cycle'],
+      [2, 'cycle'],
+    ])
+    expect(canDropBlock(blocks, 0, { parent: 'd', slot: 'content', index: 0 }, registry)).toBe(false)
+  })
+})
+
+describe('planBlockDuplicate', () => {
+  type TaggedBlock = BlockTreeItem & { tag: string }
+  type TreeShape = { blockType: string; tag: string; slots: Record<string, TreeShape[]> }
+
+  const describeNodes = (nodes: readonly BlockTreeNode<TaggedBlock>[]): TreeShape[] =>
+    nodes.map((node) => ({
+      blockType: node.block.blockType,
+      tag: node.block.tag,
+      slots: Object.fromEntries(
+        Object.entries(node.slots).map(([slot, children]) => [slot, describeNodes(children)]),
+      ),
+    }))
+
+  // Mirrors Form fieldReducer DUPLICATE_ROW / MOVE_ROW followed by the BlockTree parent remap effect
+  const applyDuplicate = (
+    blocks: readonly TaggedBlock[],
+    index: number,
+    reg: BlockSlotRegistry = registry,
+  ): { plan: BlockDuplicatePlan; next: TaggedBlock[] } | null => {
+    const plan = planBlockDuplicate(blocks, index, reg)
+    if (!plan) return null
+
+    const next = blocks.map((block) => ({ ...block }))
+    let seq = 1
+    for (const step of plan.steps) {
+      if (step.type === 'duplicate') {
+        const src = next[step.rowIndex]!
+        const clone: TaggedBlock = { ...src, ...(src.id ? { id: `dup-${seq++}` } : {}) }
+        next.splice(step.rowIndex + 1, 0, clone)
+      } else {
+        expect(step.from).not.toBe(step.to)
+        const [item] = next.splice(step.from, 1)
+        next.splice(step.to, 0, item!)
+      }
+    }
+
+    expect(next.length).toBe(blocks.length + plan.count)
+    for (const copy of plan.copies) {
+      expect(next[copy.index]?.blockType).toBe(copy.blockType)
+    }
+
+    for (const copy of plan.copies) {
+      if (copy.parentCopyIndex === null) continue
+      const parentId = next[copy.parentCopyIndex]!.id!
+      next[copy.index] = { ...next[copy.index]!, parent: parentId }
+    }
+
+    return { plan, next }
+  }
+
+  it('duplicates a container with children across two slots and preserves order, uniqueness and originals', () => {
+    const blocks: TaggedBlock[] = [
+      { id: 'c1', blockType: 'columns', tag: 'cols' },
+      { id: 'l1', blockType: 'richText', parent: 'c1', slot: 'left', tag: 'left-1' },
+      { id: 'l2', blockType: 'stats', parent: 'c1', slot: 'left', tag: 'left-2' },
+      { id: 'r1', blockType: 'card', parent: 'c1', slot: 'right', tag: 'right-1' },
+      { id: 'r2', blockType: 'richText', parent: 'c1', slot: 'right', tag: 'right-2' },
+      { id: 'after', blockType: 'banner', tag: 'after' },
+    ]
+
+    const result = applyDuplicate(blocks, 0)!
+    expect(result.plan.count).toBe(5)
+    expect(result.plan.copies.map((c) => [c.index, c.parentCopyIndex])).toEqual([
+      [1, null],
+      [2, 1],
+      [3, 1],
+      [4, 1],
+      [5, 1],
+    ])
+    expect(validateBlockTree(result.next, registry)).toEqual([])
+
+    const ids = result.next.map((b) => b.id)
+    expect(new Set(ids).size).toBe(ids.length)
+
+    const beforeTree = describeNodes(buildBlockTree(blocks, registry))
+    const afterTree = describeNodes(buildBlockTree(result.next, registry))
+    expect(afterTree).toEqual([beforeTree[0]!, beforeTree[0]!, beforeTree[1]!])
+
+    // Original rows remain intact with original ids and parent pointers
+    for (const orig of blocks) {
+      expect(result.next.find((b) => b.id === orig.id)).toEqual(orig)
+    }
+  })
+
+  it('duplicates nested containers (grandchildren) both at root and inside another container', () => {
+    const blocks: TaggedBlock[] = [
+      { id: 'outer', blockType: 'columns', tag: 'outer' },
+      { id: 'inner', blockType: 'stack', parent: 'outer', slot: 'left', tag: 'inner' },
+      { id: 'g1', blockType: 'richText', parent: 'inner', slot: 'content', tag: 'g1' },
+      { id: 'g2', blockType: 'card', parent: 'inner', slot: 'content', tag: 'g2' },
+      { id: 'sib', blockType: 'richText', parent: 'outer', slot: 'left', tag: 'sib' },
+      { id: 'r1', blockType: 'card', parent: 'outer', slot: 'right', tag: 'r1' },
+    ]
+
+    // Duplicate the outer root container with grandchildren
+    const outerDup = applyDuplicate(blocks, 0)!
+    expect(outerDup.plan.count).toBe(6)
+    expect(validateBlockTree(outerDup.next, registry)).toEqual([])
+    const outerOrigTree = describeNodes(buildBlockTree(blocks, registry))
+    expect(describeNodes(buildBlockTree(outerDup.next, registry))).toEqual([outerOrigTree[0]!, outerOrigTree[0]!])
+    expect(new Set(outerDup.next.map((b) => b.id)).size).toBe(outerDup.next.length)
+
+    // Duplicate the nested inner container: copy lands right after inner among outer.left siblings
+    const innerDup = applyDuplicate(blocks, 1)!
+    expect(innerDup.plan.count).toBe(3)
+    expect(innerDup.plan.copies.map((c) => [c.index, c.parentCopyIndex])).toEqual([
+      [2, null],
+      [3, 2],
+      [4, 2],
+    ])
+    expect(validateBlockTree(innerDup.next, registry)).toEqual([])
+    const innerTree = describeNodes(buildBlockTree(innerDup.next, registry))
+    const leftChildren = innerTree[0]!.slots.left!
+    expect(leftChildren.map((n) => n.tag)).toEqual(['inner', 'inner', 'sib'])
+    expect(leftChildren[1]).toEqual(leftChildren[0])
+    expect(new Set(innerDup.next.map((b) => b.id)).size).toBe(innerDup.next.length)
+  })
+
+  it('handles children and grandchildren located before the container in the flat array', () => {
+    const blocks: TaggedBlock[] = [
+      { id: 'g1', blockType: 'richText', parent: 's1', slot: 'content', tag: 'g1' },
+      { id: 'l1', blockType: 'card', parent: 'c1', slot: 'left', tag: 'l1' },
+      { id: 'c1', blockType: 'columns', tag: 'c1' },
+      { id: 's1', blockType: 'stack', parent: 'c1', slot: 'right', tag: 's1' },
+      { id: 'l2', blockType: 'richText', parent: 'c1', slot: 'left', tag: 'l2' },
+    ]
+
+    const result = applyDuplicate(blocks, 2)!
+    expect(result.plan.count).toBe(5)
+    expect(result.plan.copies.map((c) => c.index)).toEqual([3, 4, 5, 6, 7])
+    expect(validateBlockTree(result.next, registry)).toEqual([])
+
+    const beforeTree = describeNodes(buildBlockTree(blocks, registry))
+    const afterTree = describeNodes(buildBlockTree(result.next, registry))
+    expect(afterTree).toEqual([beforeTree[0]!, beforeTree[0]!])
+    expect(new Set(result.next.map((b) => b.id)).size).toBe(result.next.length)
+  })
+
+  it('handles non-contiguous layouts with unrelated rows interspersed', () => {
+    const blocks: TaggedBlock[] = [
+      { id: 'u0', blockType: 'banner', tag: 'u0' },
+      { id: 'l1', blockType: 'richText', parent: 'c1', slot: 'left', tag: 'l1' },
+      { id: 'u1', blockType: 'richText', tag: 'u1' },
+      { id: 'c1', blockType: 'columns', tag: 'c1' },
+      { id: 'u2', blockType: 'richText', tag: 'u2' },
+      { id: 's1', blockType: 'stack', parent: 'c1', slot: 'right', tag: 's1' },
+      { id: 'u3', blockType: 'banner', tag: 'u3' },
+      { id: 'g1', blockType: 'card', parent: 's1', slot: 'content', tag: 'g1' },
+      { id: 'u4', blockType: 'richText', tag: 'u4' },
+    ]
+
+    const result = applyDuplicate(blocks, 3)!
+    expect(result.plan.count).toBe(4)
+    expect(result.plan.copies.map((c) => c.index)).toEqual([4, 5, 6, 7])
+    expect(validateBlockTree(result.next, registry)).toEqual([])
+
+    const beforeTree = describeNodes(buildBlockTree(blocks, registry))
+    const afterTree = describeNodes(buildBlockTree(result.next, registry))
+    expect(afterTree.map((n) => n.tag)).toEqual(['u0', 'u1', 'c1', 'c1', 'u2', 'u3', 'u4'])
+    expect(afterTree[3]).toEqual(beforeTree[2])
+    expect(new Set(result.next.map((b) => b.id)).size).toBe(result.next.length)
+  })
+
+  it('copies only the single row for a leaf block or empty container', () => {
+    const blocks: TaggedBlock[] = [
+      { id: 't1', blockType: 'richText', tag: 'leaf' },
+      { id: 'c1', blockType: 'columns', tag: 'empty-cols' },
+    ]
+
+    const leafDup = applyDuplicate(blocks, 0)!
+    expect(leafDup.plan).toEqual({
+      steps: [{ type: 'duplicate', rowIndex: 0 }],
+      copies: [{ index: 1, parentCopyIndex: null, blockType: 'richText' }],
+      count: 1,
+    })
+    expect(validateBlockTree(leafDup.next, registry)).toEqual([])
+
+    const emptyDup = applyDuplicate(blocks, 1)!
+    expect(emptyDup.plan).toEqual({
+      steps: [{ type: 'duplicate', rowIndex: 1 }],
+      copies: [{ index: 2, parentCopyIndex: null, blockType: 'columns' }],
+      count: 1,
+    })
+    expect(validateBlockTree(emptyDup.next, registry)).toEqual([])
+  })
+
+  it('returns null for out-of-range, idless, invalid or detached rows', () => {
+    const blocks: BlockTreeItem[] = [
+      { id: 'c1', blockType: 'columns' },
+      { blockType: 'columns' },
+      { id: '   ', blockType: 'columns' },
+      { id: 'orphan', blockType: 'columns', parent: 'missing', slot: 'left' },
+      { id: 'slotOnlyRoot', blockType: 'slotBox' },
+      { id: 'cycA', blockType: 'columns', parent: 'cycB', slot: 'left' },
+      { id: 'cycB', blockType: 'columns', parent: 'cycA', slot: 'left' },
+      { id: 'cycChild', blockType: 'columns', parent: 'cycA', slot: 'right' },
+      { id: 'c1', blockType: 'columns' },
+    ]
+
+    expect(planBlockDuplicate(blocks, -1, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, blocks.length, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 1, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 2, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 3, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 4, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 5, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 7, registry)).toBeNull()
+    expect(planBlockDuplicate(blocks, 8, registry)).toBeNull()
+  })
+
+  it('does not copy invalid children, orphans or cycle members when duplicating a valid container', () => {
+    const restricted: BlockSlotRegistry = {
+      ...registry,
+      narrow: { slots: { onlyText: { accepts: ['richText'] } } },
+    }
+    const blocks: TaggedBlock[] = [
+      { id: 'n1', blockType: 'narrow', tag: 'narrow' },
+      { id: 'ok', blockType: 'richText', parent: 'n1', slot: 'onlyText', tag: 'ok' },
+      { blockType: 'richText', parent: 'n1', slot: 'onlyText', tag: 'idless-ok' },
+      { id: 'badSlot', blockType: 'richText', parent: 'n1', slot: 'nope', tag: 'bad-slot' },
+      { id: 'badType', blockType: 'stats', parent: 'n1', slot: 'onlyText', tag: 'bad-type' },
+      { id: 'topOnly', blockType: 'banner', parent: 'n1', slot: 'onlyText', tag: 'top-only' },
+      { id: 'orphan', blockType: 'richText', parent: 'missing', slot: 'onlyText', tag: 'orphan' },
+      { id: 'cycA', blockType: 'columns', parent: 'cycB', slot: 'left', tag: 'cycA' },
+      { id: 'cycB', blockType: 'columns', parent: 'cycA', slot: 'left', tag: 'cycB' },
+    ]
+
+    const result = applyDuplicate(blocks, 0, restricted)!
+    expect(result.plan.count).toBe(3)
+    expect(result.plan.copies.map((c) => [c.index, c.parentCopyIndex, c.blockType])).toEqual([
+      [1, null, 'narrow'],
+      [2, 1, 'richText'],
+      [3, 1, 'richText'],
+    ])
+
+    const afterTree = describeNodes(buildBlockTree(result.next, restricted))
+    expect(afterTree).toHaveLength(2)
+    expect(afterTree[1]).toEqual(afterTree[0])
+    expect(afterTree[1]!.slots.onlyText?.map((n) => n.tag)).toEqual(['ok', 'idless-ok'])
   })
 })

@@ -16,10 +16,24 @@ import {
 import { getTranslation, type ClientTranslationKeys, type I18nClient, type TFunction } from '@payloadcms/translations'
 import { Banner, DragHandleIcon, useConfig, useField, useForm, useFormFields, useTranslation } from '@payloadcms/ui'
 import type { BlocksFieldClientProps, ClientBlock } from 'payload'
-import { Fragment, useId, useMemo, useState, type CSSProperties } from 'react'
-import { getSlotNames, type BlockSlotRegistry, type BlockTreeError, type BlockTreeNode } from '../core.js'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import {
+  getSlotNames,
+  resolveSlotLabel,
+  type BlockSlotRegistry,
+  type BlockTreeError,
+  type BlockTreeNode,
+} from '../core.js'
 import { TRANSLATION_NAMESPACE, type PluginTranslationKey } from '../translations.js'
-import { buildAdminBlockTree, canDropBlock, planBlockMove, type DropTarget, type TreeRow } from './tree.js'
+import {
+  buildAdminBlockTree,
+  canDropBlock,
+  planBlockDuplicate,
+  planBlockMove,
+  type DropTarget,
+  type DuplicateCopy,
+  type TreeRow,
+} from './tree.js'
 
 export type BlockTreeProps = BlocksFieldClientProps & {
   registry: BlockSlotRegistry
@@ -47,12 +61,7 @@ const getSlotLabel = (
   parentBlockType: string | undefined,
   slotName: string,
   i18n: I18nClient,
-): string => {
-  if (!parentBlockType || !Object.hasOwn(registry, parentBlockType)) return slotName
-  const slots = registry[parentBlockType]?.slots
-  const label = slots && Object.hasOwn(slots, slotName) ? slots[slotName]?.label : undefined
-  return label ? getTranslation(label, i18n) : slotName
-}
+): string => resolveSlotLabel(registry, parentBlockType, slotName, (label) => getTranslation(label, i18n))
 
 const badgeStyle: CSSProperties = {
   fontSize: 11,
@@ -62,6 +71,20 @@ const badgeStyle: CSSProperties = {
   padding: '1px 6px',
   borderRadius: 'var(--radius-small)',
 }
+
+const actionButtonStyle: CSSProperties = {
+  marginLeft: 'auto',
+  fontSize: 12,
+  padding: '2px 8px',
+  borderRadius: 'var(--radius-small)',
+  border: '1px solid var(--color-border)',
+  backgroundColor: 'var(--color-bg)',
+  color: 'var(--color-text)',
+  cursor: 'pointer',
+}
+
+const countSubtree = (node: BlockTreeNode<TreeRow>): number =>
+  1 + Object.values(node.slots).reduce((total, list) => total + list.reduce((n, child) => n + countSubtree(child), 0), 0)
 
 function formatTreeError(
   error: BlockTreeError,
@@ -150,6 +173,9 @@ type RowCardProps = {
   dragLabel: string
   moveLabel?: string
   onMoveToTopLevel?: () => void
+  duplicateLabel?: string
+  duplicateAriaLabel?: string
+  onDuplicate?: () => void
 }
 
 function RowCard({
@@ -161,6 +187,9 @@ function RowCard({
   dragLabel,
   moveLabel,
   onMoveToTopLevel,
+  duplicateLabel,
+  duplicateAriaLabel,
+  onDuplicate,
 }: RowCardProps) {
   const { attributes, isDragging, listeners, setNodeRef, transform } = useDraggable({
     id: `drag:${row.index}`,
@@ -209,21 +238,18 @@ function RowCard({
         <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--color-text)' }}>{label}</span>
         {row.blockName && <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{row.blockName}</span>}
         {childCount && <span style={badgeStyle}>{childCount}</span>}
-        {onMoveToTopLevel && moveLabel && !readOnly && (
+        {onDuplicate && duplicateLabel && !readOnly && (
           <button
             type="button"
-            onClick={onMoveToTopLevel}
-            style={{
-              marginLeft: 'auto',
-              fontSize: 12,
-              padding: '2px 8px',
-              borderRadius: 'var(--radius-small)',
-              border: '1px solid var(--color-border)',
-              backgroundColor: 'var(--color-bg)',
-              color: 'var(--color-text)',
-              cursor: 'pointer',
-            }}
+            aria-label={duplicateAriaLabel ?? duplicateLabel}
+            onClick={onDuplicate}
+            style={actionButtonStyle}
           >
+            {duplicateLabel}
+          </button>
+        )}
+        {onMoveToTopLevel && moveLabel && !readOnly && (
+          <button type="button" onClick={onMoveToTopLevel} style={actionButtonStyle}>
             {moveLabel}
           </button>
         )}
@@ -247,8 +273,10 @@ type TreeNodeProps = {
   registry: BlockSlotRegistry
   activeIndex: number | null
   readOnly: boolean
+  maxRows?: number
   errorsByIndex: ReadonlyMap<number, string[]>
   getBlockLabel: (blockType: string) => string
+  onDuplicateBlock: (index: number) => void
   i18n: I18nClient
   t: TFunction<ClientTranslationKeys>
 }
@@ -259,8 +287,10 @@ function TreeNode({
   registry,
   activeIndex,
   readOnly,
+  maxRows,
   errorsByIndex,
   getBlockLabel,
+  onDuplicateBlock,
   i18n,
   t,
 }: TreeNodeProps) {
@@ -270,6 +300,11 @@ function TreeNode({
   const label = getBlockLabel(block.blockType)
   const childCount = Object.values(node.slots).reduce((n, list) => n + list.length, 0)
   const dragging = activeIndex !== null && !readOnly
+  const canDuplicate =
+    !readOnly &&
+    slotNames.length > 0 &&
+    containerId !== null &&
+    (typeof maxRows !== 'number' || rows.length + countSubtree(node) <= maxRows)
 
   return (
     <div>
@@ -286,6 +321,9 @@ function TreeNode({
         }
         readOnly={readOnly}
         dragLabel={translate(t, 'dragHandle', { position: formatPos(block.index), block: label })}
+        duplicateLabel={translate(t, 'duplicate')}
+        duplicateAriaLabel={translate(t, 'duplicateAria', { block: label })}
+        onDuplicate={canDuplicate ? () => onDuplicateBlock(block.index) : undefined}
       />
       {slotNames.length > 0 && (
         <div
@@ -324,8 +362,10 @@ function TreeNode({
                       registry={registry}
                       activeIndex={activeIndex}
                       readOnly={readOnly}
+                      maxRows={maxRows}
                       errorsByIndex={errorsByIndex}
                       getBlockLabel={getBlockLabel}
+                      onDuplicateBlock={onDuplicateBlock}
                       i18n={i18n}
                       t={t}
                     />
@@ -356,6 +396,11 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
   // Stable ID works around @dnd-kit/core SSR hydration mismatch (clauderic/dnd-kit#926)
   const dndId = useId()
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
+  const pendingRemapRef = useRef<{
+    path: string
+    expectedLength: number
+    copies: readonly DuplicateCopy[]
+  } | null>(null)
 
   const rowsSnapshot = useFormFields(([fields]) => {
     const fieldRows = fields?.[path]?.rows
@@ -425,6 +470,57 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
       errorMessage: undefined,
     })
     // UPDATE leaves form unmodified when row order didn't change
+    setModified(true)
+  }
+
+  // DUPLICATE_ROW generates fresh ids inside the reducer, so copied descendants are remapped after render
+  useEffect(() => {
+    const pending = pendingRemapRef.current
+    if (!pending) return
+    pendingRemapRef.current = null
+    if (pending.path !== path || rows.length !== pending.expectedLength) return
+    for (const copy of pending.copies) {
+      if (rows[copy.index]?.blockType !== copy.blockType) return
+    }
+    const updates: Array<{ index: number; parentId: string }> = []
+    for (const copy of pending.copies) {
+      if (copy.parentCopyIndex === null) continue
+      const parentId = rows[copy.parentCopyIndex]?.id
+      if (!parentId) return
+      updates.push({ index: copy.index, parentId })
+    }
+    for (const { index, parentId } of updates) {
+      dispatchFields({
+        type: 'UPDATE',
+        path: `${path}.${index}.parent`,
+        value: parentId,
+        valid: true,
+        errorMessage: undefined,
+      })
+    }
+    if (updates.length > 0) setModified(true)
+  }, [rows, path, dispatchFields, setModified])
+
+  const duplicateBlock = (index: number) => {
+    if (pendingRemapRef.current) return
+    const plan = planBlockDuplicate(rows, index, registry)
+    if (!plan) return
+    if (typeof field?.maxRows === 'number' && rows.length + plan.count > field.maxRows) return
+
+    if (plan.copies.some((copy) => copy.parentCopyIndex !== null)) {
+      pendingRemapRef.current = {
+        path,
+        expectedLength: rows.length + plan.count,
+        copies: plan.copies,
+      }
+    }
+    for (const step of plan.steps) {
+      if (step.type === 'duplicate') {
+        dispatchFields({ type: 'DUPLICATE_ROW', path, rowIndex: step.rowIndex })
+      } else {
+        dispatchFields({ type: 'MOVE_ROW', path, moveFromIndex: step.from, moveToIndex: step.to })
+      }
+    }
     setModified(true)
   }
 
@@ -512,8 +608,10 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
                   registry={registry}
                   activeIndex={activeIndex}
                   readOnly={isReadOnly}
+                  maxRows={field?.maxRows}
                   errorsByIndex={errorsByIndex}
                   getBlockLabel={getBlockLabel}
+                  onDuplicateBlock={duplicateBlock}
                   i18n={i18n}
                   t={t}
                 />

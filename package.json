@@ -1,6 +1,6 @@
 {
   "name": "@webflare/payload-block-slots",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Nest blocks in named slots of other blocks inside a single Payload blocks field.",
   "license": "MIT",
   "author": "Webflare OÜ",

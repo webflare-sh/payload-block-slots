@@ -21,6 +21,11 @@ export type DropTarget =
   | { parent: string; slot: string; index: number }
 export type MoveStep = { from: number; to: number }
 export type BlockMovePlan = { moves: MoveStep[]; movedToIndex: number }
+export type DuplicateStep =
+  | { type: 'duplicate'; rowIndex: number }
+  | { type: 'move'; from: number; to: number }
+export type DuplicateCopy = { index: number; parentCopyIndex: number | null; blockType: string }
+export type BlockDuplicatePlan = { steps: DuplicateStep[]; copies: DuplicateCopy[]; count: number }
 
 type IndexedRow = BlockTreeItem & { index: number }
 
@@ -132,4 +137,93 @@ export function planBlockMove(
 
   if (moves.length === 0 && sameList) return null
   return { moves, movedToIndex: order.indexOf(movedIndex) }
+}
+
+const findNodeByIndex = (
+  nodes: readonly BlockTreeNode<IndexedRow>[],
+  index: number,
+): BlockTreeNode<IndexedRow> | undefined => {
+  for (const node of nodes) {
+    if (node.block.index === index) return node
+    for (const children of Object.values(node.slots)) {
+      const found = findNodeByIndex(children, index)
+      if (found) return found
+    }
+  }
+}
+
+export function planBlockDuplicate(
+  blocks: readonly BlockTreeItem[],
+  index: number,
+  registry: BlockSlotRegistry,
+): BlockDuplicatePlan | null {
+  if (index < 0 || index >= blocks.length) return null
+  const target = blocks[index]
+  if (!target || !normalize(target.id)) return null
+
+  const indexed: IndexedRow[] = blocks.map((b, i) => ({ ...b, index: i }))
+  const roots = buildBlockTree(indexed, registry)
+  const targetNode = findNodeByIndex(roots, index)
+  if (!targetNode) return null
+
+  const descendantIndices: number[] = []
+  const collectDescendants = (node: BlockTreeNode<IndexedRow>) => {
+    for (const children of Object.values(node.slots)) {
+      for (const child of children) {
+        descendantIndices.push(child.block.index)
+        collectDescendants(child)
+      }
+    }
+  }
+  collectDescendants(targetNode)
+  descendantIndices.sort((a, b) => a - b)
+
+  type SimEntry = { origIndex: number; isCopy: boolean }
+  const origEntries: SimEntry[] = blocks.map((_, i) => ({ origIndex: i, isCopy: false }))
+  const sim: SimEntry[] = [...origEntries]
+  const steps: DuplicateStep[] = []
+  const copyEntries: SimEntry[] = []
+
+  const containerCopy: SimEntry = { origIndex: index, isCopy: true }
+  steps.push({ type: 'duplicate', rowIndex: index })
+  sim.splice(index + 1, 0, containerCopy)
+  copyEntries.push(containerCopy)
+  let lastCopy = containerCopy
+
+  for (const descIndex of descendantIndices) {
+    const origPos = sim.indexOf(origEntries[descIndex]!)
+    const copy: SimEntry = { origIndex: descIndex, isCopy: true }
+    steps.push({ type: 'duplicate', rowIndex: origPos })
+    sim.splice(origPos + 1, 0, copy)
+    copyEntries.push(copy)
+
+    const from = origPos + 1
+    const anchor = sim.indexOf(lastCopy)
+    const to = from < anchor ? anchor : anchor + 1
+    if (from !== to) {
+      steps.push({ type: 'move', from, to })
+      sim.splice(from, 1)
+      sim.splice(to, 0, copy)
+    }
+    lastCopy = copy
+  }
+
+  const copyFinalIndexByOrigId = new Map<string, number>()
+  for (const entry of copyEntries) {
+    const origId = normalize(blocks[entry.origIndex]?.id)
+    if (origId) copyFinalIndexByOrigId.set(origId, sim.indexOf(entry))
+  }
+
+  const copies: DuplicateCopy[] = copyEntries.map((entry, k) => {
+    const orig = blocks[entry.origIndex]!
+    const finalIndex = sim.indexOf(entry)
+    if (k === 0) {
+      return { index: finalIndex, parentCopyIndex: null, blockType: orig.blockType }
+    }
+    const parentId = normalize(orig.parent)
+    const parentCopyIndex = parentId ? (copyFinalIndexByOrigId.get(parentId) ?? null) : null
+    return { index: finalIndex, parentCopyIndex, blockType: orig.blockType }
+  })
+
+  return { steps, copies, count: copies.length }
 }

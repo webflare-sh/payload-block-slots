@@ -65,16 +65,48 @@ export function getSlotNames(registry: BlockSlotRegistry, blockType: string): st
   return slots ? Object.keys(slots) : []
 }
 
+export function getDeclaredSlotLabels(registry: BlockSlotRegistry, slot: string): StaticLabel[] {
+  if (!slot) return []
+  const labels: StaticLabel[] = []
+  for (const blockType of Object.keys(registry)) {
+    const label = getSlotConfig(registry, blockType, slot)?.label
+    if (label) labels.push(label)
+  }
+  return labels
+}
+
+export function resolveSlotLabel(
+  registry: BlockSlotRegistry,
+  parentBlockType: string | undefined,
+  slot: string | undefined,
+  translateLabel: (label: StaticLabel) => string,
+): string {
+  const name = slot ?? ''
+  if (!name) return ''
+  if (parentBlockType !== undefined) {
+    const label = getSlotConfig(registry, parentBlockType, name)?.label
+    const translated = label ? translateLabel(label) : ''
+    return translated || name
+  }
+  const unique = new Set<string>()
+  for (const label of getDeclaredSlotLabels(registry, name)) {
+    const translated = translateLabel(label)
+    if (translated) unique.add(translated)
+  }
+  return unique.size === 1 ? [...unique][0]! : name
+}
+
 const hasParentCycle = (
   selfId: string | null,
   parentId: string,
   getParent: (id: string) => string | null,
 ): boolean => {
+  if (!selfId) return false
   const seen = new Set<string>()
-  if (selfId) seen.add(selfId)
   let cur: string | null = parentId
   while (cur) {
-    if (seen.has(cur)) return true
+    if (cur === selfId) return true
+    if (seen.has(cur)) return false
     seen.add(cur)
     cur = getParent(cur)
   }

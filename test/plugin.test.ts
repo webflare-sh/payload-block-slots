@@ -707,12 +707,90 @@ describe('blockSlotsPlugin hooks', () => {
     expect(err.data.errors.map((e) => [e.path, e.message])).toEqual([
       ['outer.0.inner.1.parent', 'plugin-block-slots:duplicateId'],
       ['outer.0.inner.2.parent', 'plugin-block-slots:parentWithoutSlot'],
-      ['outer.0.inner.3.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"left"}'],
+      ['outer.0.inner.3.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"Links"}'],
       ['outer.0.inner.4.parent', 'plugin-block-slots:unknownSlot|{"parentBlockType":"Spalten","slot":"unknown"}'],
       [
         'outer.0.inner.5.parent',
         'plugin-block-slots:childNotAccepted|{"blockType":"Spalten","parentBlockType":"Spalten","slot":"Rechts"}',
       ],
+    ])
+  })
+
+  it('localizes slot labels for slotWithoutParent when unambiguous and falls back to raw key on conflict or unknown slot', () => {
+    const sidebar: Block = {
+      slug: 'sidebar',
+      labels: { singular: { en: 'Sidebar', de: 'Seitenleiste' }, plural: { en: 'Sidebars', de: 'Seitenleisten' } },
+      custom: {
+        blockSlots: {
+          slots: {
+            body: { label: { en: 'Body', de: 'Inhalt' } },
+            right: { label: { en: 'Right', de: 'Rechts' } },
+          },
+        } satisfies BlockSlotsConfig,
+      },
+      fields: [],
+    }
+    const panel: Block = {
+      slug: 'panel',
+      labels: { singular: { en: 'Panel', de: 'Bereich' }, plural: { en: 'Panels', de: 'Bereiche' } },
+      custom: {
+        blockSlots: {
+          slots: {
+            body: { label: { en: 'Body', de: 'Hauptbereich' } },
+          },
+        } satisfies BlockSlotsConfig,
+      },
+      fields: [],
+    }
+
+    const config = blockSlotsPlugin()(makeConfig({
+      blocks: [makeColumnsBlock(), makeRichTextBlock(), sidebar, panel],
+      collections: [
+        {
+          slug: 'pages',
+          fields: [{ name: 'blocks', type: 'blocks', blocks: ['columns', 'richText', 'sidebar', 'panel'] }],
+        },
+      ],
+    })) as Config
+
+    const hook = config.collections![0]!.hooks!.beforeValidate![0]!
+    const run = (blocks: Record<string, unknown>[], lang: string) => {
+      try {
+        hook({
+          data: { blocks },
+          originalDoc: {},
+          req: makeReq(lang),
+          collection: config.collections![0] as never,
+          context: {},
+          operation: 'create',
+        })
+        return []
+      } catch (error) {
+        expect(error).toBeInstanceOf(ValidationError)
+        return (error as ValidationError).data.errors.map((e) => [e.path, e.message])
+      }
+    }
+
+    const blocks = [
+      { id: 'p1', blockType: 'panel' },
+      { id: 't1', blockType: 'richText', slot: 'right' },
+      { id: 't2', blockType: 'richText', slot: 'body' },
+      { id: 't3', blockType: 'richText', slot: 'undeclared' },
+      { id: 't4', blockType: 'richText', parent: 'p1', slot: 'right' },
+      { id: 't5', blockType: 'richText', parent: 'p1', slot: 'undeclared' },
+    ]
+
+    expect(run(blocks, 'de')).toEqual([
+      ['blocks.1.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"Rechts"}'],
+      ['blocks.2.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"body"}'],
+      ['blocks.3.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"undeclared"}'],
+      ['blocks.4.parent', 'plugin-block-slots:unknownSlot|{"parentBlockType":"Bereich","slot":"right"}'],
+      ['blocks.5.parent', 'plugin-block-slots:unknownSlot|{"parentBlockType":"Bereich","slot":"undeclared"}'],
+    ])
+
+    // In English both sidebar.body and panel.body translate to "Body", so the label is unambiguous
+    expect(run([{ id: 't2', blockType: 'richText', slot: 'body' }], 'en')).toEqual([
+      ['blocks.0.parent', 'plugin-block-slots:slotWithoutParent|{"slot":"Body"}'],
     ])
   })
 })
