@@ -11,7 +11,9 @@ import {
   canDropBlock,
   planBlockDuplicate,
   planBlockMove,
+  resolveDuplicate,
   type BlockDuplicatePlan,
+  type PendingDuplicate,
   type DropTarget,
   type TreeRow,
 } from '../src/client/tree.js'
@@ -468,5 +470,67 @@ describe('planBlockDuplicate', () => {
     expect(afterTree).toHaveLength(2)
     expect(afterTree[1]).toEqual(afterTree[0])
     expect(afterTree[1]!.slots.onlyText?.map((n) => n.tag)).toEqual(['ok', 'idless-ok'])
+  })
+})
+
+describe('resolveDuplicate', () => {
+  const before = [
+    { id: 'c1', blockType: 'columns' },
+    { id: 'l1', blockType: 'richText', parent: 'c1', slot: 'left' },
+    { id: 'after', blockType: 'banner' },
+  ]
+  const plan = planBlockDuplicate(before, 0, registry)!
+  const pending: PendingDuplicate = {
+    previousIds: before.map((b) => b.id),
+    expectedLength: before.length + plan.count,
+    copies: plan.copies,
+  }
+  const applied = [
+    { id: 'c1', blockType: 'columns' },
+    { id: 'n1', blockType: 'columns' },
+    { id: 'n2', blockType: 'richText' },
+    { id: 'l1', blockType: 'richText' },
+    { id: 'after', blockType: 'banner' },
+  ]
+
+  it('waits while the duplicate dispatches have not reached the rows', () => {
+    expect(resolveDuplicate(before, pending)).toEqual({ status: 'waiting' })
+  })
+
+  it('returns the parent remap once the expected rows exist', () => {
+    expect(resolveDuplicate(applied, pending)).toEqual({
+      status: 'ready',
+      parentUpdates: [{ index: 2, parentId: 'n1' }],
+    })
+  })
+
+  it('fails and lists only the added rows, highest index first, on a row count mismatch', () => {
+    const outcome = resolveDuplicate(applied.slice(0, 3).concat(applied.slice(4)), pending)
+    expect(outcome).toEqual({ status: 'failed', rollbackIndices: [2, 1] })
+  })
+
+  it('fails when a copy has an unexpected block type', () => {
+    const wrong = applied.map((row) => (row.id === 'n2' ? { ...row, blockType: 'banner' } : row))
+    expect(resolveDuplicate(wrong, pending)).toEqual({ status: 'failed', rollbackIndices: [2, 1] })
+  })
+
+  it('fails when the copy of the parent has no id to remap to', () => {
+    const noId = applied.map((row) => (row.id === 'n1' ? { ...row, id: null } : row))
+    const outcome = resolveDuplicate(noId, pending)
+    expect(outcome.status).toBe('failed')
+  })
+
+  it('fails when a different block count shows up without the expected copies', () => {
+    const outcome = resolveDuplicate([...before, { id: 'x', blockType: 'banner' }], pending)
+    expect(outcome).toEqual({ status: 'failed', rollbackIndices: [3] })
+  })
+
+  it('handles a plan without remap', () => {
+    const solo = planBlockDuplicate([{ id: 's', blockType: 'stack' }], 0, registry)!
+    const soloPending: PendingDuplicate = { previousIds: ['s'], expectedLength: 2, copies: solo.copies }
+    expect(resolveDuplicate([{ id: 's', blockType: 'stack' }, { id: 's2', blockType: 'stack' }], soloPending)).toEqual({
+      status: 'ready',
+      parentUpdates: [],
+    })
   })
 })

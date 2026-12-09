@@ -14,7 +14,7 @@ import {
   type DragEndEvent,
 } from '@dnd-kit/core'
 import { getTranslation, type ClientTranslationKeys, type I18nClient, type TFunction } from '@payloadcms/translations'
-import { Banner, DragHandleIcon, useConfig, useField, useForm, useFormFields, useTranslation } from '@payloadcms/ui'
+import { Banner, DragHandleIcon, toast, useConfig, useField, useForm, useFormFields, useTranslation } from '@payloadcms/ui'
 import type { BlocksFieldClientProps, ClientBlock } from 'payload'
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
@@ -30,8 +30,9 @@ import {
   canDropBlock,
   planBlockDuplicate,
   planBlockMove,
+  resolveDuplicate,
   type DropTarget,
-  type DuplicateCopy,
+  type PendingDuplicate,
   type TreeRow,
 } from './tree.js'
 
@@ -396,11 +397,7 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
   // Stable ID works around @dnd-kit/core SSR hydration mismatch (clauderic/dnd-kit#926)
   const dndId = useId()
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
-  const pendingRemapRef = useRef<{
-    path: string
-    expectedLength: number
-    copies: readonly DuplicateCopy[]
-  } | null>(null)
+  const pendingDuplicateRef = useRef<PendingDuplicate | null>(null)
 
   const rowsSnapshot = useFormFields(([fields]) => {
     const fieldRows = fields?.[path]?.rows
@@ -473,23 +470,24 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
     setModified(true)
   }
 
-  // DUPLICATE_ROW generates fresh ids inside the reducer, so copied descendants are remapped after render
+  // DUPLICATE_ROW generates fresh ids inside the reducer, so copied descendants are remapped after render.
+  // The pending plan is only cleared once the rows were checked; an unexpected result rolls the copy back.
   useEffect(() => {
-    const pending = pendingRemapRef.current
+    const pending = pendingDuplicateRef.current
     if (!pending) return
-    pendingRemapRef.current = null
-    if (pending.path !== path || rows.length !== pending.expectedLength) return
-    for (const copy of pending.copies) {
-      if (rows[copy.index]?.blockType !== copy.blockType) return
+    const outcome = resolveDuplicate(rows, pending)
+    if (outcome.status === 'waiting') return
+    pendingDuplicateRef.current = null
+
+    if (outcome.status === 'failed') {
+      for (const rowIndex of outcome.rollbackIndices) {
+        dispatchFields({ type: 'REMOVE_ROW', path, rowIndex })
+      }
+      toast.error(translate(t, 'duplicateFailed'))
+      return
     }
-    const updates: Array<{ index: number; parentId: string }> = []
-    for (const copy of pending.copies) {
-      if (copy.parentCopyIndex === null) continue
-      const parentId = rows[copy.parentCopyIndex]?.id
-      if (!parentId) return
-      updates.push({ index: copy.index, parentId })
-    }
-    for (const { index, parentId } of updates) {
+
+    for (const { index, parentId } of outcome.parentUpdates) {
       dispatchFields({
         type: 'UPDATE',
         path: `${path}.${index}.parent`,
@@ -498,21 +496,20 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
         errorMessage: undefined,
       })
     }
-    if (updates.length > 0) setModified(true)
-  }, [rows, path, dispatchFields, setModified])
+    if (outcome.parentUpdates.length > 0) setModified(true)
+  }, [rows, path, dispatchFields, setModified, t])
 
   const duplicateBlock = (index: number) => {
-    if (pendingRemapRef.current) return
+    const inFlight = pendingDuplicateRef.current
+    if (inFlight && rows.length !== inFlight.expectedLength - inFlight.copies.length) return
     const plan = planBlockDuplicate(rows, index, registry)
     if (!plan) return
     if (typeof field?.maxRows === 'number' && rows.length + plan.count > field.maxRows) return
 
-    if (plan.copies.some((copy) => copy.parentCopyIndex !== null)) {
-      pendingRemapRef.current = {
-        path,
-        expectedLength: rows.length + plan.count,
-        copies: plan.copies,
-      }
+    pendingDuplicateRef.current = {
+      previousIds: rows.flatMap((row) => (row.id ? [row.id] : [])),
+      expectedLength: rows.length + plan.count,
+      copies: plan.copies,
     }
     for (const step of plan.steps) {
       if (step.type === 'duplicate') {

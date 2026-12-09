@@ -26,6 +26,15 @@ export type DuplicateStep =
   | { type: 'move'; from: number; to: number }
 export type DuplicateCopy = { index: number; parentCopyIndex: number | null; blockType: string }
 export type BlockDuplicatePlan = { steps: DuplicateStep[]; copies: DuplicateCopy[]; count: number }
+export type PendingDuplicate = {
+  previousIds: readonly string[]
+  expectedLength: number
+  copies: readonly DuplicateCopy[]
+}
+export type DuplicateOutcome =
+  | { status: 'waiting' }
+  | { status: 'ready'; parentUpdates: Array<{ index: number; parentId: string }> }
+  | { status: 'failed'; rollbackIndices: number[] }
 
 type IndexedRow = BlockTreeItem & { index: number }
 
@@ -226,4 +235,32 @@ export function planBlockDuplicate(
   })
 
   return { steps, copies, count: copies.length }
+}
+
+export function resolveDuplicate(
+  rows: readonly Pick<TreeRow, 'id' | 'blockType'>[],
+  pending: PendingDuplicate,
+): DuplicateOutcome {
+  const previous = new Set(pending.previousIds)
+  const added: number[] = []
+  rows.forEach((row, index) => {
+    const id = normalize(row.id)
+    if (id && !previous.has(id)) added.push(index)
+  })
+  // The duplicate dispatches have not reached the rows yet
+  if (added.length === 0 && rows.length === pending.expectedLength - pending.copies.length) return { status: 'waiting' }
+
+  const failed: DuplicateOutcome = { status: 'failed', rollbackIndices: [...added].reverse() }
+  if (rows.length !== pending.expectedLength || added.length !== pending.copies.length) return failed
+  if (!pending.copies.every((copy) => rows[copy.index]?.blockType === copy.blockType)) return failed
+  if (!pending.copies.every((copy) => added.includes(copy.index))) return failed
+
+  const parentUpdates: Array<{ index: number; parentId: string }> = []
+  for (const copy of pending.copies) {
+    if (copy.parentCopyIndex === null) continue
+    const parentId = normalize(rows[copy.parentCopyIndex]?.id)
+    if (!parentId) return failed
+    parentUpdates.push({ index: copy.index, parentId })
+  }
+  return { status: 'ready', parentUpdates }
 }
