@@ -15,7 +15,7 @@ import {
 } from '@dnd-kit/core'
 import { getTranslation, type ClientTranslationKeys, type I18nClient, type TFunction } from '@payloadcms/translations'
 import { Banner, DragHandleIcon, toast, useConfig, useField, useForm, useFormFields, useTranslation } from '@payloadcms/ui'
-import type { BlocksFieldClientProps, ClientBlock } from 'payload'
+import type { BlocksFieldClientProps, ClientBlock, FormState } from 'payload'
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   getSlotNames,
@@ -27,12 +27,15 @@ import {
 import { TRANSLATION_NAMESPACE, type PluginTranslationKey } from '../translations.js'
 import {
   buildAdminBlockTree,
+  buildCopiedRows,
   canDropBlock,
-  planBlockDuplicate,
+  createRowId,
   planBlockMove,
-  resolveDuplicate,
+  planDeepCopy,
+  resolveDeepCopy,
   type DropTarget,
-  type PendingDuplicate,
+  type FormFieldStateLike,
+  type PendingDeepCopy,
   type TreeRow,
 } from './tree.js'
 
@@ -391,13 +394,13 @@ function TreeNode({
 
 export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} }: BlockTreeProps) {
   const { disabled, path } = useField({ potentiallyStalePath: pathFromProps })
-  const { dispatchFields, setModified } = useForm()
+  const { dispatchFields, getFields, setModified } = useForm()
   const { config } = useConfig()
   const { i18n, t } = useTranslation()
   // Stable ID works around @dnd-kit/core SSR hydration mismatch (clauderic/dnd-kit#926)
   const dndId = useId()
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
-  const pendingDuplicateRef = useRef<PendingDuplicate | null>(null)
+  const pendingDuplicateRef = useRef<PendingDeepCopy | null>(null)
 
   const rowsSnapshot = useFormFields(([fields]) => {
     const fieldRows = fields?.[path]?.rows
@@ -470,53 +473,45 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
     setModified(true)
   }
 
-  // DUPLICATE_ROW generates fresh ids inside the reducer, so copied descendants are remapped after render.
-  // The pending plan is only cleared once the rows were checked; an unexpected result rolls the copy back.
+  // Copies go in with ADD_ROW, the same path as "Add block": fresh IDs, final parents, fields rendered by the server.
+  // DUPLICATE_ROW is avoided: its clone lacks the rendered field components, which suspended the edit view and,
+  // under React Strict Mode, made Payload reset the form. The rows are checked once; failures drop only the copies.
   useEffect(() => {
     const pending = pendingDuplicateRef.current
     if (!pending) return
-    const outcome = resolveDuplicate(rows, pending)
+    const outcome = resolveDeepCopy(rows, pending)
     if (outcome.status === 'waiting') return
     pendingDuplicateRef.current = null
-
     if (outcome.status === 'failed') {
       for (const rowIndex of outcome.rollbackIndices) {
         dispatchFields({ type: 'REMOVE_ROW', path, rowIndex })
       }
       toast.error(translate(t, 'duplicateFailed'))
-      return
     }
-
-    for (const { index, parentId } of outcome.parentUpdates) {
-      dispatchFields({
-        type: 'UPDATE',
-        path: `${path}.${index}.parent`,
-        value: parentId,
-        valid: true,
-        errorMessage: undefined,
-      })
-    }
-    if (outcome.parentUpdates.length > 0) setModified(true)
-  }, [rows, path, dispatchFields, setModified, t])
+  }, [rows, path, dispatchFields, t])
 
   const duplicateBlock = (index: number) => {
-    const inFlight = pendingDuplicateRef.current
-    if (inFlight && rows.length !== inFlight.expectedLength - inFlight.copies.length) return
-    const plan = planBlockDuplicate(rows, index, registry)
+    if (pendingDuplicateRef.current) return
+    const plan = planDeepCopy(rows, index, registry)
     if (!plan) return
-    if (typeof field?.maxRows === 'number' && rows.length + plan.count > field.maxRows) return
+    if (typeof field?.maxRows === 'number' && rows.length + plan.copies.length > field.maxRows) return
 
-    pendingDuplicateRef.current = {
-      previousIds: rows.flatMap((row) => (row.id ? [row.id] : [])),
-      expectedLength: rows.length + plan.count,
-      copies: plan.copies,
+    let copies: ReturnType<typeof buildCopiedRows>
+    try {
+      copies = buildCopiedRows(getFields() as Record<string, FormFieldStateLike>, path, plan, createRowId)
+    } catch {
+      toast.error(translate(t, 'duplicateFailed'))
+      return
     }
-    for (const step of plan.steps) {
-      if (step.type === 'duplicate') {
-        dispatchFields({ type: 'DUPLICATE_ROW', path, rowIndex: step.rowIndex })
-      } else {
-        dispatchFields({ type: 'MOVE_ROW', path, moveFromIndex: step.from, moveToIndex: step.to })
-      }
+    pendingDuplicateRef.current = { previousLength: rows.length, insertAt: plan.insertAt, rows: copies }
+    for (const copy of copies) {
+      dispatchFields({
+        type: 'ADD_ROW',
+        path,
+        rowIndex: copy.rowIndex,
+        blockType: copy.blockType,
+        subFieldState: copy.subFieldState as FormState,
+      })
     }
     setModified(true)
   }

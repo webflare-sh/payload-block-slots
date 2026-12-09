@@ -21,19 +21,42 @@ export type DropTarget =
   | { parent: string; slot: string; index: number }
 export type MoveStep = { from: number; to: number }
 export type BlockMovePlan = { moves: MoveStep[]; movedToIndex: number }
-export type DuplicateStep =
-  | { type: 'duplicate'; rowIndex: number }
-  | { type: 'move'; from: number; to: number }
-export type DuplicateCopy = { index: number; parentCopyIndex: number | null; blockType: string }
-export type BlockDuplicatePlan = { steps: DuplicateStep[]; copies: DuplicateCopy[]; count: number }
-export type PendingDuplicate = {
-  previousIds: readonly string[]
-  expectedLength: number
-  copies: readonly DuplicateCopy[]
+export type DeepCopyEntry = {
+  /** Index of the source row in the flat blocks array. */
+  sourceIndex: number
+  /** Position (in `copies`) of the copy that becomes this copy's parent; `null` keeps the source's parent and slot. */
+  parentCopy: number | null
+  blockType: string
 }
-export type DuplicateOutcome =
+export type DeepCopyPlan = {
+  /** Copies are inserted as one contiguous run starting at this index (directly after the source container). */
+  insertAt: number
+  /** The container first, then its descendants in their original array order. */
+  copies: DeepCopyEntry[]
+}
+/** Minimal shape of a Payload form field state entry the copy needs to know about. */
+export type FormFieldStateLike = {
+  value?: unknown
+  initialValue?: unknown
+  rows?: unknown
+  [key: string]: unknown
+}
+export type CopiedRow = {
+  rowIndex: number
+  id: string
+  blockType: string
+  parent: string | null
+  slot: string | null
+  subFieldState: Record<string, FormFieldStateLike>
+}
+export type PendingDeepCopy = {
+  previousLength: number
+  insertAt: number
+  rows: ReadonlyArray<Pick<CopiedRow, 'id' | 'blockType' | 'parent' | 'slot'>>
+}
+export type DeepCopyOutcome =
   | { status: 'waiting' }
-  | { status: 'ready'; parentUpdates: Array<{ index: number; parentId: string }> }
+  | { status: 'ready' }
   | { status: 'failed'; rollbackIndices: number[] }
 
 type IndexedRow = BlockTreeItem & { index: number }
@@ -161,106 +184,170 @@ const findNodeByIndex = (
   }
 }
 
-export function planBlockDuplicate(
+export function planDeepCopy(
   blocks: readonly BlockTreeItem[],
   index: number,
   registry: BlockSlotRegistry,
-): BlockDuplicatePlan | null {
+): DeepCopyPlan | null {
   if (index < 0 || index >= blocks.length) return null
   const target = blocks[index]
   if (!target || !normalize(target.id)) return null
 
   const indexed: IndexedRow[] = blocks.map((b, i) => ({ ...b, index: i }))
-  const roots = buildBlockTree(indexed, registry)
-  const targetNode = findNodeByIndex(roots, index)
+  const targetNode = findNodeByIndex(buildBlockTree(indexed, registry), index)
   if (!targetNode) return null
 
-  const descendantIndices: number[] = []
-  const collectDescendants = (node: BlockTreeNode<IndexedRow>) => {
+  const descendants: IndexedRow[] = []
+  const collect = (node: BlockTreeNode<IndexedRow>) => {
     for (const children of Object.values(node.slots)) {
       for (const child of children) {
-        descendantIndices.push(child.block.index)
-        collectDescendants(child)
+        descendants.push(child.block)
+        collect(child)
       }
     }
   }
-  collectDescendants(targetNode)
-  descendantIndices.sort((a, b) => a - b)
+  collect(targetNode)
+  descendants.sort((a, b) => a.index - b.index)
 
-  type SimEntry = { origIndex: number; isCopy: boolean }
-  const origEntries: SimEntry[] = blocks.map((_, i) => ({ origIndex: i, isCopy: false }))
-  const sim: SimEntry[] = [...origEntries]
-  const steps: DuplicateStep[] = []
-  const copyEntries: SimEntry[] = []
-
-  const containerCopy: SimEntry = { origIndex: index, isCopy: true }
-  steps.push({ type: 'duplicate', rowIndex: index })
-  sim.splice(index + 1, 0, containerCopy)
-  copyEntries.push(containerCopy)
-  let lastCopy = containerCopy
-
-  for (const descIndex of descendantIndices) {
-    const origPos = sim.indexOf(origEntries[descIndex]!)
-    const copy: SimEntry = { origIndex: descIndex, isCopy: true }
-    steps.push({ type: 'duplicate', rowIndex: origPos })
-    sim.splice(origPos + 1, 0, copy)
-    copyEntries.push(copy)
-
-    const from = origPos + 1
-    const anchor = sim.indexOf(lastCopy)
-    const to = from < anchor ? anchor : anchor + 1
-    if (from !== to) {
-      steps.push({ type: 'move', from, to })
-      sim.splice(from, 1)
-      sim.splice(to, 0, copy)
-    }
-    lastCopy = copy
-  }
-
-  const copyFinalIndexByOrigId = new Map<string, number>()
-  for (const entry of copyEntries) {
-    const origId = normalize(blocks[entry.origIndex]?.id)
-    if (origId) copyFinalIndexByOrigId.set(origId, sim.indexOf(entry))
-  }
-
-  const copies: DuplicateCopy[] = copyEntries.map((entry, k) => {
-    const orig = blocks[entry.origIndex]!
-    const finalIndex = sim.indexOf(entry)
-    if (k === 0) {
-      return { index: finalIndex, parentCopyIndex: null, blockType: orig.blockType }
-    }
-    const parentId = normalize(orig.parent)
-    const parentCopyIndex = parentId ? (copyFinalIndexByOrigId.get(parentId) ?? null) : null
-    return { index: finalIndex, parentCopyIndex, blockType: orig.blockType }
+  const sources = [targetNode.block, ...descendants]
+  const copyPositionById = new Map<string, number>()
+  sources.forEach((row, k) => {
+    const id = normalize(row.id)
+    if (id) copyPositionById.set(id, k)
   })
 
-  return { steps, copies, count: copies.length }
+  return {
+    insertAt: index + 1,
+    copies: sources.map((row, k) => ({
+      sourceIndex: row.index,
+      parentCopy: k === 0 ? null : (copyPositionById.get(normalize(row.parent) ?? '') ?? null),
+      blockType: row.blockType,
+    })),
+  }
 }
 
-export function resolveDuplicate(
-  rows: readonly Pick<TreeRow, 'id' | 'blockType'>[],
-  pending: PendingDuplicate,
-): DuplicateOutcome {
-  const previous = new Set(pending.previousIds)
-  const added: number[] = []
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+const isReactNode = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && typeof (value as { $$typeof?: unknown }).$$typeof === 'symbol'
+
+/** Deep copy of plain data; React elements and lazy references are dropped, other instances (Date, File) are kept. */
+export function copyPlainData<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.filter((item) => !isReactNode(item)).map((item) => copyPlainData(item)) as T
+  }
+  if (!isPlainObject(value)) return value
+  const out: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (isReactNode(entry)) continue
+    out[key] = copyPlainData(entry)
+  }
+  return out as T
+}
+
+// Server-rendered components, render bookkeeping and stale errors must not travel with a copy.
+const DROPPED_FIELD_KEYS = ['customComponents', 'lastRenderedPath', 'errorMessage', 'errorPaths'] as const
+
+const copyFieldState = (state: FormFieldStateLike): FormFieldStateLike => {
+  const copy = copyPlainData(state)
+  for (const key of DROPPED_FIELD_KEYS) delete copy[key]
+  if (copy.valid === false) delete copy.valid
+  return copy
+}
+
+const setValue = (state: FormFieldStateLike | undefined, value: unknown): FormFieldStateLike => ({
+  ...(state ?? {}),
+  value,
+  initialValue: value,
+})
+
+/**
+ * Builds the sub-field states for every copy of a deep copy plan from the current form state.
+ * Every copy (and every nested array/blocks row inside it) gets a fresh ID from `createId`;
+ * descendants point at the fresh ID of their copied parent, so no remapping is needed afterwards.
+ */
+export function buildCopiedRows(
+  fields: Readonly<Record<string, FormFieldStateLike | undefined>>,
+  path: string,
+  plan: DeepCopyPlan,
+  createId: () => string,
+): CopiedRow[] {
+  const ids = plan.copies.map(() => createId())
+  return plan.copies.map((entry, k) => {
+    const prefix = `${path}.${entry.sourceIndex}.`
+    const subFieldState: Record<string, FormFieldStateLike> = {}
+    for (const [key, state] of Object.entries(fields)) {
+      if (state && key.startsWith(prefix)) subFieldState[key.slice(prefix.length)] = copyFieldState(state)
+    }
+
+    // Nested array/blocks rows inside the copied block need their own fresh IDs.
+    for (const key of Object.keys(subFieldState).filter((key) => key.endsWith('.id'))) {
+      if (normalize(str(subFieldState[key]?.value)) === null) continue
+      const nestedId = createId()
+      subFieldState[key] = setValue(subFieldState[key], nestedId)
+      const segments = key.split('.')
+      const rowIndex = Number(segments[segments.length - 2])
+      const parentKey = segments.slice(0, -2).join('.')
+      const parentRows = subFieldState[parentKey]?.rows
+      if (Number.isInteger(rowIndex) && Array.isArray(parentRows) && isPlainObject(parentRows[rowIndex])) {
+        parentRows[rowIndex] = { ...parentRows[rowIndex], id: nestedId }
+      }
+    }
+
+    const id = ids[k]!
+    subFieldState.id = setValue(subFieldState.id, id)
+    let parent = normalize(str(subFieldState.parent?.value))
+    if (entry.parentCopy !== null) {
+      parent = ids[entry.parentCopy] ?? null
+      subFieldState.parent = setValue(subFieldState.parent, parent)
+    }
+    const slot = normalize(str(subFieldState.slot?.value))
+    return { rowIndex: plan.insertAt + k, id, blockType: entry.blockType, parent, slot, subFieldState }
+  })
+}
+
+const str = (value: unknown): string | null => (typeof value === 'string' ? value : null)
+
+/**
+ * Checks the rows after the copies were dispatched. Only rows that carry one of the fresh copy IDs are ever
+ * rolled back, so an unexpected result can never remove an editor's existing blocks.
+ */
+export function resolveDeepCopy(
+  rows: readonly Pick<TreeRow, 'id' | 'blockType' | 'parent' | 'slot'>[],
+  pending: PendingDeepCopy,
+): DeepCopyOutcome {
+  const copyIds = new Set(pending.rows.map((row) => row.id))
+  const present: number[] = []
   rows.forEach((row, index) => {
     const id = normalize(row.id)
-    if (id && !previous.has(id)) added.push(index)
+    if (id && copyIds.has(id)) present.push(index)
   })
-  // The duplicate dispatches have not reached the rows yet
-  if (added.length === 0 && rows.length === pending.expectedLength - pending.copies.length) return { status: 'waiting' }
+  if (present.length === 0 && rows.length === pending.previousLength) return { status: 'waiting' }
 
-  const failed: DuplicateOutcome = { status: 'failed', rollbackIndices: [...added].reverse() }
-  if (rows.length !== pending.expectedLength || added.length !== pending.copies.length) return failed
-  if (!pending.copies.every((copy) => rows[copy.index]?.blockType === copy.blockType)) return failed
-  if (!pending.copies.every((copy) => added.includes(copy.index))) return failed
+  const matches =
+    rows.length === pending.previousLength + pending.rows.length &&
+    pending.rows.every((expected, k) => {
+      const row = rows[pending.insertAt + k]
+      return (
+        row !== undefined &&
+        normalize(row.id) === expected.id &&
+        row.blockType === expected.blockType &&
+        normalize(row.parent) === normalize(expected.parent) &&
+        normalize(row.slot) === normalize(expected.slot)
+      )
+    })
+  if (matches) return { status: 'ready' }
+  return { status: 'failed', rollbackIndices: present.sort((a, b) => b - a) }
+}
 
-  const parentUpdates: Array<{ index: number; parentId: string }> = []
-  for (const copy of pending.copies) {
-    if (copy.parentCopyIndex === null) continue
-    const parentId = normalize(rows[copy.parentCopyIndex]?.id)
-    if (!parentId) return failed
-    parentUpdates.push({ index: copy.index, parentId })
-  }
-  return { status: 'ready', parentUpdates }
+/** 24 hex characters, the same shape as the IDs Payload generates for array and blocks rows. */
+export function createRowId(): string {
+  const bytes = new Uint8Array(8)
+  globalThis.crypto.getRandomValues(bytes)
+  const time = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0').slice(-8)
+  return time + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }

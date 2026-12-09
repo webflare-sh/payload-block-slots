@@ -163,7 +163,7 @@ On every target `blocks` field, the plugin sets `admin.isSortable = false` on th
 
 The tree view lets editors drag blocks between top level and slots, reorder siblings in preorder, inspect validation errors inline, and recover orphaned or invalid blocks via the detached-blocks area ("Move to top level" when top-level placement is valid).
 
-Each valid container block in the tree also has a **Duplicate with children** button that copies the block together with all its descendants (fresh IDs, remapped `parent` references, preserved sibling and slot order). If the copied rows do not match the plan, the copy is rolled back and an error toast is shown. Payload's native row **Duplicate** action in the standard blocks list copies only the single block, because a plugin cannot intercept it. Duplicating a whole document remaps all `parent` references automatically.
+Each valid container block in the tree also has a **Duplicate with children** button that copies the block together with all its descendants, including unsaved edits (fresh IDs, `parent` references pointing at the copies, preserved sibling and slot order). The copies are added like newly added blocks, so Payload renders their fields (for example rich text editors) from the copied values instead of reusing rendered components. If the added rows do not match the plan, only the new copies are removed again and an error toast is shown; existing blocks are never touched. Payload's native row **Duplicate** action in the standard blocks list copies only the single block, because a plugin cannot intercept it. Duplicating a whole document remaps all `parent` references automatically.
 
 ## Frontend rendering
 

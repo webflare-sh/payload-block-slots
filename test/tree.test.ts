@@ -9,11 +9,16 @@ import {
 import {
   buildAdminBlockTree,
   canDropBlock,
-  planBlockDuplicate,
+  buildCopiedRows,
+  copyPlainData,
+  createRowId,
   planBlockMove,
-  resolveDuplicate,
-  type BlockDuplicatePlan,
-  type PendingDuplicate,
+  planDeepCopy,
+  resolveDeepCopy,
+  type CopiedRow,
+  type DeepCopyPlan,
+  type FormFieldStateLike,
+  type PendingDeepCopy,
   type DropTarget,
   type TreeRow,
 } from '../src/client/tree.js'
@@ -231,9 +236,10 @@ describe('buildAdminBlockTree', () => {
   })
 })
 
-describe('planBlockDuplicate', () => {
+describe('planDeepCopy + buildCopiedRows', () => {
   type TaggedBlock = BlockTreeItem & { tag: string }
   type TreeShape = { blockType: string; tag: string; slots: Record<string, TreeShape[]> }
+  const PATH = 'sections.0.blocks'
 
   const describeNodes = (nodes: readonly BlockTreeNode<TaggedBlock>[]): TreeShape[] =>
     nodes.map((node) => ({
@@ -244,42 +250,45 @@ describe('planBlockDuplicate', () => {
       ),
     }))
 
-  // Mirrors Form fieldReducer DUPLICATE_ROW / MOVE_ROW followed by the BlockTree parent remap effect
+  const field = (value: unknown): FormFieldStateLike => ({ value, initialValue: value, valid: true })
+  const toFields = (blocks: readonly TaggedBlock[]): Record<string, FormFieldStateLike> => {
+    const fields: Record<string, FormFieldStateLike> = { [PATH]: { value: blocks.length, rows: blocks.map((b) => ({ id: b.id })) } }
+    blocks.forEach((b, i) => {
+      if (b.id) fields[`${PATH}.${i}.id`] = field(b.id)
+      fields[`${PATH}.${i}.blockType`] = field(b.blockType)
+      fields[`${PATH}.${i}.parent`] = field(b.parent ?? null)
+      fields[`${PATH}.${i}.slot`] = field(b.slot ?? null)
+      fields[`${PATH}.${i}.tag`] = field(b.tag)
+    })
+    return fields
+  }
+
+  // Mirrors how BlockTree dispatches one Form ADD_ROW per copy, then checks the rows once
   const applyDuplicate = (
     blocks: readonly TaggedBlock[],
     index: number,
     reg: BlockSlotRegistry = registry,
-  ): { plan: BlockDuplicatePlan; next: TaggedBlock[] } | null => {
-    const plan = planBlockDuplicate(blocks, index, reg)
+  ): { plan: DeepCopyPlan; copies: CopiedRow[]; next: TaggedBlock[] } | null => {
+    const plan = planDeepCopy(blocks, index, reg)
     if (!plan) return null
-
-    const next = blocks.map((block) => ({ ...block }))
     let seq = 1
-    for (const step of plan.steps) {
-      if (step.type === 'duplicate') {
-        const src = next[step.rowIndex]!
-        const clone: TaggedBlock = { ...src, ...(src.id ? { id: `dup-${seq++}` } : {}) }
-        next.splice(step.rowIndex + 1, 0, clone)
-      } else {
-        expect(step.from).not.toBe(step.to)
-        const [item] = next.splice(step.from, 1)
-        next.splice(step.to, 0, item!)
-      }
+    const copies = buildCopiedRows(toFields(blocks), PATH, plan, () => `new-${seq++}`)
+    const next = blocks.map((block) => ({ ...block }))
+    for (const copy of copies) {
+      next.splice(copy.rowIndex, 0, {
+        id: copy.id,
+        blockType: copy.blockType,
+        parent: copy.parent,
+        slot: copy.slot,
+        tag: copy.subFieldState.tag?.value as string,
+      })
     }
-
-    expect(next.length).toBe(blocks.length + plan.count)
-    for (const copy of plan.copies) {
-      expect(next[copy.index]?.blockType).toBe(copy.blockType)
-    }
-
-    for (const copy of plan.copies) {
-      if (copy.parentCopyIndex === null) continue
-      const parentId = next[copy.parentCopyIndex]!.id!
-      next[copy.index] = { ...next[copy.index]!, parent: parentId }
-    }
-
-    return { plan, next }
+    const pending: PendingDeepCopy = { previousLength: blocks.length, insertAt: plan.insertAt, rows: copies }
+    expect(resolveDeepCopy(next, pending)).toEqual({ status: 'ready' })
+    return { plan, copies, next }
   }
+  const parentPositions = (copies: readonly CopiedRow[]) =>
+    copies.map((copy) => (copies.findIndex((other) => other.id === copy.parent) === -1 ? null : copies.findIndex((other) => other.id === copy.parent)))
 
   it('duplicates a container with children across two slots and preserves order, uniqueness and originals', () => {
     const blocks: TaggedBlock[] = [
@@ -292,14 +301,8 @@ describe('planBlockDuplicate', () => {
     ]
 
     const result = applyDuplicate(blocks, 0)!
-    expect(result.plan.count).toBe(5)
-    expect(result.plan.copies.map((c) => [c.index, c.parentCopyIndex])).toEqual([
-      [1, null],
-      [2, 1],
-      [3, 1],
-      [4, 1],
-      [5, 1],
-    ])
+    expect(result.copies.map((c) => c.rowIndex)).toEqual([1, 2, 3, 4, 5])
+    expect(parentPositions(result.copies)).toEqual([null, 0, 0, 0, 0])
     expect(validateBlockTree(result.next, registry)).toEqual([])
 
     const ids = result.next.map((b) => b.id)
@@ -327,7 +330,7 @@ describe('planBlockDuplicate', () => {
 
     // Duplicate the outer root container with grandchildren
     const outerDup = applyDuplicate(blocks, 0)!
-    expect(outerDup.plan.count).toBe(6)
+    expect(outerDup.copies).toHaveLength(6)
     expect(validateBlockTree(outerDup.next, registry)).toEqual([])
     const outerOrigTree = describeNodes(buildBlockTree(blocks, registry))
     expect(describeNodes(buildBlockTree(outerDup.next, registry))).toEqual([outerOrigTree[0]!, outerOrigTree[0]!])
@@ -335,12 +338,9 @@ describe('planBlockDuplicate', () => {
 
     // Duplicate the nested inner container: copy lands right after inner among outer.left siblings
     const innerDup = applyDuplicate(blocks, 1)!
-    expect(innerDup.plan.count).toBe(3)
-    expect(innerDup.plan.copies.map((c) => [c.index, c.parentCopyIndex])).toEqual([
-      [2, null],
-      [3, 2],
-      [4, 2],
-    ])
+    expect(innerDup.copies.map((c) => c.rowIndex)).toEqual([2, 3, 4])
+    expect(parentPositions(innerDup.copies)).toEqual([null, 0, 0])
+    expect(innerDup.copies[0]).toMatchObject({ parent: 'outer', slot: 'left' })
     expect(validateBlockTree(innerDup.next, registry)).toEqual([])
     const innerTree = describeNodes(buildBlockTree(innerDup.next, registry))
     const leftChildren = innerTree[0]!.slots.left!
@@ -359,8 +359,8 @@ describe('planBlockDuplicate', () => {
     ]
 
     const result = applyDuplicate(blocks, 2)!
-    expect(result.plan.count).toBe(5)
-    expect(result.plan.copies.map((c) => c.index)).toEqual([3, 4, 5, 6, 7])
+    expect(result.copies.map((c) => c.rowIndex)).toEqual([3, 4, 5, 6, 7])
+    expect(result.copies.map((c) => c.subFieldState.tag?.value)).toEqual(['c1', 'g1', 'l1', 's1', 'l2'])
     expect(validateBlockTree(result.next, registry)).toEqual([])
 
     const beforeTree = describeNodes(buildBlockTree(blocks, registry))
@@ -383,8 +383,7 @@ describe('planBlockDuplicate', () => {
     ]
 
     const result = applyDuplicate(blocks, 3)!
-    expect(result.plan.count).toBe(4)
-    expect(result.plan.copies.map((c) => c.index)).toEqual([4, 5, 6, 7])
+    expect(result.copies.map((c) => c.rowIndex)).toEqual([4, 5, 6, 7])
     expect(validateBlockTree(result.next, registry)).toEqual([])
 
     const beforeTree = describeNodes(buildBlockTree(blocks, registry))
@@ -401,19 +400,11 @@ describe('planBlockDuplicate', () => {
     ]
 
     const leafDup = applyDuplicate(blocks, 0)!
-    expect(leafDup.plan).toEqual({
-      steps: [{ type: 'duplicate', rowIndex: 0 }],
-      copies: [{ index: 1, parentCopyIndex: null, blockType: 'richText' }],
-      count: 1,
-    })
+    expect(leafDup.plan).toEqual({ insertAt: 1, copies: [{ sourceIndex: 0, parentCopy: null, blockType: 'richText' }] })
     expect(validateBlockTree(leafDup.next, registry)).toEqual([])
 
     const emptyDup = applyDuplicate(blocks, 1)!
-    expect(emptyDup.plan).toEqual({
-      steps: [{ type: 'duplicate', rowIndex: 1 }],
-      copies: [{ index: 2, parentCopyIndex: null, blockType: 'columns' }],
-      count: 1,
-    })
+    expect(emptyDup.plan).toEqual({ insertAt: 2, copies: [{ sourceIndex: 1, parentCopy: null, blockType: 'columns' }] })
     expect(validateBlockTree(emptyDup.next, registry)).toEqual([])
   })
 
@@ -430,15 +421,15 @@ describe('planBlockDuplicate', () => {
       { id: 'c1', blockType: 'columns' },
     ]
 
-    expect(planBlockDuplicate(blocks, -1, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, blocks.length, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 1, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 2, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 3, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 4, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 5, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 7, registry)).toBeNull()
-    expect(planBlockDuplicate(blocks, 8, registry)).toBeNull()
+    expect(planDeepCopy(blocks, -1, registry)).toBeNull()
+    expect(planDeepCopy(blocks, blocks.length, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 1, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 2, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 3, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 4, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 5, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 7, registry)).toBeNull()
+    expect(planDeepCopy(blocks, 8, registry)).toBeNull()
   })
 
   it('does not copy invalid children, orphans or cycle members when duplicating a valid container', () => {
@@ -459,12 +450,12 @@ describe('planBlockDuplicate', () => {
     ]
 
     const result = applyDuplicate(blocks, 0, restricted)!
-    expect(result.plan.count).toBe(3)
-    expect(result.plan.copies.map((c) => [c.index, c.parentCopyIndex, c.blockType])).toEqual([
-      [1, null, 'narrow'],
-      [2, 1, 'richText'],
-      [3, 1, 'richText'],
+    expect(result.copies.map((c) => [c.rowIndex, c.blockType])).toEqual([
+      [1, 'narrow'],
+      [2, 'richText'],
+      [3, 'richText'],
     ])
+    expect(parentPositions(result.copies)).toEqual([null, 0, 0])
 
     const afterTree = describeNodes(buildBlockTree(result.next, restricted))
     expect(afterTree).toHaveLength(2)
@@ -473,64 +464,131 @@ describe('planBlockDuplicate', () => {
   })
 })
 
-describe('resolveDuplicate', () => {
-  const before = [
-    { id: 'c1', blockType: 'columns' },
-    { id: 'l1', blockType: 'richText', parent: 'c1', slot: 'left' },
-    { id: 'after', blockType: 'banner' },
-  ]
-  const plan = planBlockDuplicate(before, 0, registry)!
-  const pending: PendingDuplicate = {
-    previousIds: before.map((b) => b.id),
-    expectedLength: before.length + plan.count,
-    copies: plan.copies,
+describe('buildCopiedRows', () => {
+  const PATH = 'blocks'
+  const lazyComponent = { $$typeof: Symbol.for('react.lazy'), _payload: {} }
+  const fields: Record<string, FormFieldStateLike> = {
+    title: { value: 'Page' },
+    [PATH]: { value: 2, rows: [{ id: 'c1' }, { id: 't1' }] },
+    [`${PATH}.0.id`]: { value: 'c1', initialValue: 'c1' },
+    [`${PATH}.0.blockType`]: { value: 'columns' },
+    [`${PATH}.0.parent`]: { value: null },
+    [`${PATH}.0.slot`]: { value: null },
+    [`${PATH}.1.id`]: { value: 't1', initialValue: 't1' },
+    [`${PATH}.1.blockType`]: { value: 'richText' },
+    [`${PATH}.1.parent`]: { value: 'c1', initialValue: 'c1' },
+    [`${PATH}.1.slot`]: { value: 'left' },
+    [`${PATH}.1.content`]: {
+      value: { root: { children: [{ text: 'unsaved edit' }] } },
+      initialValue: { root: { children: [] } },
+      customComponents: { Field: lazyComponent },
+      lastRenderedPath: `${PATH}.1.content`,
+      errorMessage: 'stale',
+      valid: false,
+    },
+    [`${PATH}.1.items`]: { value: 1, rows: [{ id: 'nested-1', collapsed: true }] },
+    [`${PATH}.1.items.0.id`]: { value: 'nested-1', initialValue: 'nested-1' },
+    [`${PATH}.1.items.0.label`]: { value: 'Item' },
   }
-  const applied = [
-    { id: 'c1', blockType: 'columns' },
-    { id: 'n1', blockType: 'columns' },
-    { id: 'n2', blockType: 'richText' },
-    { id: 'l1', blockType: 'richText' },
-    { id: 'after', blockType: 'banner' },
+  const plan = planDeepCopy(
+    [
+      { id: 'c1', blockType: 'columns' },
+      { id: 't1', blockType: 'richText', parent: 'c1', slot: 'left' },
+    ],
+    0,
+    registry,
+  )!
+
+  it('copies current (unsaved) values with fresh ids and the copied parent', () => {
+    let seq = 1
+    const [container, child] = buildCopiedRows(fields, PATH, plan, () => `id-${seq++}`)
+    expect(container).toMatchObject({ rowIndex: 1, id: 'id-1', blockType: 'columns', parent: null, slot: null })
+    expect(child).toMatchObject({ rowIndex: 2, id: 'id-2', blockType: 'richText', parent: 'id-1', slot: 'left' })
+    expect(child!.subFieldState.id).toEqual({ value: 'id-2', initialValue: 'id-2' })
+    expect(child!.subFieldState.parent).toEqual({ value: 'id-1', initialValue: 'id-1' })
+    expect(child!.subFieldState.content?.value).toEqual({ root: { children: [{ text: 'unsaved edit' }] } })
+    expect(child!.subFieldState.title).toBeUndefined()
+  })
+
+  it('drops rendered components, render bookkeeping and stale errors', () => {
+    const [, child] = buildCopiedRows(fields, PATH, plan, createRowId)
+    const content = child!.subFieldState.content!
+    expect(content.customComponents).toBeUndefined()
+    expect(content.lastRenderedPath).toBeUndefined()
+    expect(content.errorMessage).toBeUndefined()
+    expect(content.valid).toBeUndefined()
+  })
+
+  it('gives nested array rows fresh ids and keeps their row metadata', () => {
+    let seq = 1
+    const [, child] = buildCopiedRows(fields, PATH, plan, () => `id-${seq++}`)
+    expect(child!.subFieldState['items.0.id']).toEqual({ value: 'id-3', initialValue: 'id-3' })
+    expect(child!.subFieldState.items?.rows).toEqual([{ id: 'id-3', collapsed: true }])
+  })
+
+  it('never mutates the source form state', () => {
+    const snapshot = JSON.stringify(fields)
+    buildCopiedRows(fields, PATH, plan, createRowId)
+    expect(JSON.stringify(fields)).toBe(snapshot)
+    expect(fields[`${PATH}.1.items`]?.rows).toEqual([{ id: 'nested-1', collapsed: true }])
+  })
+})
+
+describe('copyPlainData and createRowId', () => {
+  it('deep copies plain data, removes React nodes and keeps class instances', () => {
+    const date = new Date(0)
+    const element = { $$typeof: Symbol.for('react.transitional.element') }
+    const source = { a: [1, { b: 'x' }, element], c: { d: element, e: date } }
+    const copy = copyPlainData(source)
+    expect(copy).toEqual({ a: [1, { b: 'x' }], c: { e: date } } as unknown as typeof source)
+    expect(copy.a[1]).not.toBe(source.a[1])
+    expect(copy.c.e).toBe(date)
+  })
+
+  it('creates unique 24 character hex ids', () => {
+    const ids = Array.from({ length: 200 }, () => createRowId())
+    expect(ids.every((id) => /^[0-9a-f]{24}$/.test(id))).toBe(true)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+})
+
+describe('resolveDeepCopy', () => {
+  const before = [
+    { id: 'c1', blockType: 'columns', parent: null, slot: null },
+    { id: 'l1', blockType: 'richText', parent: 'c1', slot: 'left' },
+    { id: 'after', blockType: 'banner', parent: null, slot: null },
   ]
+  const pending: PendingDeepCopy = {
+    previousLength: before.length,
+    insertAt: 2,
+    rows: [
+      { id: 'n1', blockType: 'columns', parent: null, slot: null },
+      { id: 'n2', blockType: 'richText', parent: 'n1', slot: 'left' },
+    ],
+  }
+  const applied = [...before.slice(0, 2), ...pending.rows, before[2]!]
 
-  it('waits while the duplicate dispatches have not reached the rows', () => {
-    expect(resolveDuplicate(before, pending)).toEqual({ status: 'waiting' })
+  it('waits while the copies have not reached the rows', () => {
+    expect(resolveDeepCopy(before, pending)).toEqual({ status: 'waiting' })
   })
 
-  it('returns the parent remap once the expected rows exist', () => {
-    expect(resolveDuplicate(applied, pending)).toEqual({
-      status: 'ready',
-      parentUpdates: [{ index: 2, parentId: 'n1' }],
-    })
+  it('is ready when every copy sits at its position with its type, parent and slot', () => {
+    expect(resolveDeepCopy(applied, pending)).toEqual({ status: 'ready' })
   })
 
-  it('fails and lists only the added rows, highest index first, on a row count mismatch', () => {
-    const outcome = resolveDuplicate(applied.slice(0, 3).concat(applied.slice(4)), pending)
-    expect(outcome).toEqual({ status: 'failed', rollbackIndices: [2, 1] })
+  it('rolls back only the fresh copies, highest index first', () => {
+    const wrongParent = applied.map((row) => (row.id === 'n2' ? { ...row, parent: 'c1' } : row))
+    expect(resolveDeepCopy(wrongParent, pending)).toEqual({ status: 'failed', rollbackIndices: [3, 2] })
+    const moved = [applied[0]!, applied[2]!, applied[1]!, applied[3]!, applied[4]!]
+    expect(resolveDeepCopy(moved, pending)).toEqual({ status: 'failed', rollbackIndices: [3, 1] })
   })
 
-  it('fails when a copy has an unexpected block type', () => {
-    const wrong = applied.map((row) => (row.id === 'n2' ? { ...row, blockType: 'banner' } : row))
-    expect(resolveDuplicate(wrong, pending)).toEqual({ status: 'failed', rollbackIndices: [2, 1] })
+  it('never lists existing rows when the form was replaced underneath the copy', () => {
+    expect(resolveDeepCopy(before.slice(0, 1), pending)).toEqual({ status: 'failed', rollbackIndices: [] })
+    expect(resolveDeepCopy([], pending)).toEqual({ status: 'failed', rollbackIndices: [] })
   })
 
-  it('fails when the copy of the parent has no id to remap to', () => {
-    const noId = applied.map((row) => (row.id === 'n1' ? { ...row, id: null } : row))
-    const outcome = resolveDuplicate(noId, pending)
-    expect(outcome.status).toBe('failed')
-  })
-
-  it('fails when a different block count shows up without the expected copies', () => {
-    const outcome = resolveDuplicate([...before, { id: 'x', blockType: 'banner' }], pending)
-    expect(outcome).toEqual({ status: 'failed', rollbackIndices: [3] })
-  })
-
-  it('handles a plan without remap', () => {
-    const solo = planBlockDuplicate([{ id: 's', blockType: 'stack' }], 0, registry)!
-    const soloPending: PendingDuplicate = { previousIds: ['s'], expectedLength: 2, copies: solo.copies }
-    expect(resolveDuplicate([{ id: 's', blockType: 'stack' }, { id: 's2', blockType: 'stack' }], soloPending)).toEqual({
-      status: 'ready',
-      parentUpdates: [],
-    })
+  it('fails when only some copies arrived', () => {
+    expect(resolveDeepCopy([...before, pending.rows[0]!], pending)).toEqual({ status: 'failed', rollbackIndices: [3] })
   })
 })

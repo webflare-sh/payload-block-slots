@@ -10,8 +10,9 @@ Instructions for coding agents working in this repository and integrating `@webf
 - `src/translations.ts` — `en` and `de` strings under namespace `plugin-block-slots`.
 - `src/client/index.ts` — `@webflare/payload-block-slots/client` (`'use client'`), exports `BlockTree`.
 - `src/client/BlockTree.tsx` — admin drag-and-drop tree component (`@dnd-kit/core`, `@payloadcms/ui`).
-- `src/client/tree.ts` — pure admin tree helpers (`buildAdminBlockTree`, `canDropBlock`, `planBlockMove`, `planBlockDuplicate`).
-  - Tree cards provide a "Duplicate with children" action backed by `planBlockDuplicate` (copies a container with all descendants, fresh IDs, remapped `parent` references, preserved order). Payload's native blocks-field row "Duplicate" copies only the single block (a plugin cannot intercept it); whole-document duplication remaps all parents via `beforeDuplicate` → `beforeValidate`.
+- `src/client/tree.ts` — pure admin tree helpers (`buildAdminBlockTree`, `canDropBlock`, `planBlockMove`, `planDeepCopy`, `buildCopiedRows`, `resolveDeepCopy`).
+  - Tree cards provide a "Duplicate with children" action: `planDeepCopy` picks the container and its descendants, `buildCopiedRows` copies their current form state (React components, `lastRenderedPath` and errors dropped; fresh IDs, including nested array rows; descendants point at the copied parent), and `BlockTree` inserts them with Form `ADD_ROW` right after the container. `resolveDeepCopy` checks the result once and only ever rolls back rows carrying the fresh copy IDs.
+  - Do not build deep copies on `DUPLICATE_ROW`: it clones the row's form state without its server-rendered field components, and with fields such as rich text this broke the edit view in development (the view suspended, React Strict Mode re-ran its effects and Payload reset the form to its initial state). `ADD_ROW` goes through the same path as adding a new block. Payload's native blocks-field row "Duplicate" copies only the single block (a plugin cannot intercept it); whole-document duplication remaps all parents via `beforeDuplicate` → `beforeValidate`.
 - `test/core.test.ts`, `test/tree.test.ts`, `test/plugin.test.ts` — Bun unit tests.
 - `.agents/skills/integrate-block-slots/SKILL.md` — step-by-step skill for integrating the plugin into a Payload app.
 
