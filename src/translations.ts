@@ -1,0 +1,56 @@
+export const TRANSLATION_NAMESPACE = 'plugin-block-slots' as const
+
+export const translations = {
+  en: {
+    [TRANSLATION_NAMESPACE]: {
+      errorLabel: 'Block {{position}} ({{blockType}}): {{message}}',
+      duplicateId: 'Duplicate block ID.',
+      parentWithoutSlot: 'Parent block is set, but no slot is chosen.',
+      slotWithoutParent: 'Slot “{{slot}}” is set without a parent block.',
+      parentNotFound: 'Parent block not found.',
+      unknownSlot: 'Parent block ({{parentBlockType}}) has no slot “{{slot}}”.',
+      childNotAccepted: 'Block type “{{blockType}}” is not allowed in slot “{{slot}}” of {{parentBlockType}}.',
+      topLevelOnly: '“{{blockType}}” can only be placed at the top level.',
+      slotOnly: '“{{blockType}}” can only be placed inside a slot.',
+      cycle: 'Circular nesting: this block references itself through its parent chain.',
+      title: 'Block structure',
+      hint: 'Drag a block into a slot or reorder blocks here.',
+      empty: 'No blocks yet.',
+      topLevelDrop: 'Drop here for top level',
+      slotEmpty: 'Drop a block into “{{slot}}”',
+      childrenOne: '1 child',
+      childrenMany: '{{count}} children',
+      needsAttention: 'Orphaned or invalid blocks',
+      moveToTopLevel: 'Move to top level',
+      errorsHeading: 'Block structure has errors:',
+      dragHandle: 'Drag block {{position}} ({{block}})',
+    },
+  },
+  de: {
+    [TRANSLATION_NAMESPACE]: {
+      errorLabel: 'Block {{position}} ({{blockType}}): {{message}}',
+      duplicateId: 'Doppelte Block-ID.',
+      parentWithoutSlot: 'Elternblock ist gesetzt, aber kein Slot gewählt.',
+      slotWithoutParent: 'Slot „{{slot}}“ ist ohne Elternblock gesetzt.',
+      parentNotFound: 'Elternblock nicht gefunden.',
+      unknownSlot: 'Elternblock ({{parentBlockType}}) hat keinen Slot „{{slot}}“.',
+      childNotAccepted: 'Block-Typ „{{blockType}}“ ist im Slot „{{slot}}“ von {{parentBlockType}} nicht erlaubt.',
+      topLevelOnly: '„{{blockType}}“ kann nur auf oberster Ebene liegen.',
+      slotOnly: '„{{blockType}}“ kann nur in einem Slot liegen.',
+      cycle: 'Zyklische Verschachtelung: Dieser Block verweist über seine Elternkette auf sich selbst.',
+      title: 'Blockstruktur',
+      hint: 'Ziehe einen Block in einen Slot oder sortiere Blöcke hier um.',
+      empty: 'Noch keine Blöcke.',
+      topLevelDrop: 'Hier für oberste Ebene ablegen',
+      slotEmpty: 'Ziehe einen Block in „{{slot}}“',
+      childrenOne: '1 Kind',
+      childrenMany: '{{count}} Kinder',
+      needsAttention: 'Verwaiste oder ungültige Blöcke',
+      moveToTopLevel: 'Auf oberste Ebene verschieben',
+      errorsHeading: 'Die Blockstruktur hat Fehler:',
+      dragHandle: 'Block {{position}} ({{block}}) ziehen',
+    },
+  },
+} as const
+
+export type PluginTranslationKey = keyof (typeof translations)['en'][typeof TRANSLATION_NAMESPACE]
