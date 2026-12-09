@@ -165,6 +165,8 @@ The tree view lets editors drag blocks between top level and slots, reorder sibl
 
 Each valid container block in the tree also has a **Duplicate with children** button that copies the block together with all its descendants, including unsaved edits (fresh IDs, `parent` references pointing at the copies, preserved sibling and slot order). The copies are added like newly added blocks, so Payload renders their fields (for example rich text editors) from the copied values instead of reusing rendered components. If the added rows do not match the plan, only the new copies are removed again and an error toast is shown; existing blocks are never touched. Payload's native row **Duplicate** action in the standard blocks list copies only the single block, because a plugin cannot intercept it. Duplicating a whole document remaps all `parent` references automatically.
 
+Removing a container with Payload's native row **Remove** action also removes all of its descendants (nested containers included) and shows a short info toast, so no orphans are left behind. Only a pure removal triggers this; moves, duplicates, form resets and reloads do not, and blocks that were already orphaned in saved data are kept and shown in the detached-blocks area.
+
 ## Frontend rendering
 
 Import `buildBlockTree` from `@webflare/payload-block-slots/core`. This entry point has zero dependencies and works in any frontend framework or runtime.

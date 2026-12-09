@@ -13,6 +13,7 @@ import {
   copyPlainData,
   createRowId,
   planBlockMove,
+  planCascadeRemoval,
   planDeepCopy,
   resolveDeepCopy,
   type CopiedRow,
@@ -590,5 +591,75 @@ describe('resolveDeepCopy', () => {
 
   it('fails when only some copies arrived', () => {
     expect(resolveDeepCopy([...before, pending.rows[0]!], pending)).toEqual({ status: 'failed', rollbackIndices: [3] })
+  })
+})
+
+describe('planCascadeRemoval', () => {
+  type R = { id: string | null; parent?: string | null }
+  const before: R[] = [
+    { id: 'c1' },
+    { id: 's1', parent: 'c1' },
+    { id: 't1', parent: 's1' },
+    { id: 't2', parent: 's1' },
+    { id: 'l1', parent: 'c1' },
+    { id: 'c2' },
+    { id: 'x1', parent: 'c2' },
+    { id: 'solo' },
+  ]
+  const without = (...ids: string[]) => before.filter((row) => !ids.includes(row.id!))
+
+  it('removes direct and nested descendants of a removed container, highest index first', () => {
+    expect(planCascadeRemoval(before, without('c1'))).toEqual({ removedIds: ['c1'], rowIndices: [3, 2, 1, 0] })
+  })
+
+  it('removes the whole subtree of a removed nested container but keeps its siblings', () => {
+    const plan = planCascadeRemoval(before, without('s1'))!
+    expect(plan.removedIds).toEqual(['s1'])
+    const after = without('s1')
+    expect(plan.rowIndices.map((i) => after[i]!.id)).toEqual(['t2', 't1'])
+  })
+
+  it('does nothing when only a leaf is removed', () => {
+    expect(planCascadeRemoval(before, without('t1'))).toBeNull()
+    expect(planCascadeRemoval(before, without('solo'))).toBeNull()
+  })
+
+  it('handles several removed containers at once', () => {
+    const plan = planCascadeRemoval(before, without('c1', 'c2'))!
+    const after = without('c1', 'c2')
+    expect(plan.removedIds).toEqual(['c1', 'c2'])
+    expect(plan.rowIndices.map((i) => after[i]!.id)).toEqual(['x1', 'l1', 't2', 't1', 's1'])
+  })
+
+  it('ignores moves, duplicates and unchanged rows', () => {
+    expect(planCascadeRemoval(before, before)).toBeNull()
+    expect(planCascadeRemoval(before, [...before].reverse())).toBeNull()
+    expect(planCascadeRemoval(before, [...before, { id: 'new' }])).toBeNull()
+    const moved = [...without('c1'), before[0]!]
+    expect(planCascadeRemoval(before, moved)).toBeNull()
+  })
+
+  it('ignores a form reset or reload that brings different IDs', () => {
+    const replaced = [{ id: 'a' }, { id: 'b', parent: 'a' }]
+    expect(planCascadeRemoval(before, replaced)).toBeNull()
+    expect(planCascadeRemoval(before, [...without('c1'), { id: 'other' }])).toBeNull()
+    expect(planCascadeRemoval(before, [])).toBeNull()
+    expect(planCascadeRemoval([], before)).toBeNull()
+  })
+
+  it('never deletes rows that were already orphaned or whose parent never existed', () => {
+    const withOrphan: R[] = [...before, { id: 'orphan', parent: 'ghost' }]
+    expect(planCascadeRemoval(withOrphan, withOrphan.filter((row) => row.id !== 'solo'))).toBeNull()
+    const plan = planCascadeRemoval(withOrphan, withOrphan.filter((row) => row.id !== 'c2'))!
+    const after = withOrphan.filter((row) => row.id !== 'c2')
+    expect(plan.rowIndices.map((i) => after[i]!.id)).toEqual(['x1'])
+  })
+
+  it('terminates on parent cycles and refuses rows without an ID', () => {
+    const cyclic: R[] = [{ id: 'a', parent: 'b' }, { id: 'b', parent: 'a' }, { id: 'c', parent: 'a' }, { id: 'gone' }]
+    expect(planCascadeRemoval(cyclic, cyclic.slice(0, 3))).toBeNull()
+    const withRoot: R[] = [{ id: 'r' }, { id: 'a', parent: 'r' }, { id: 'b', parent: 'a' }]
+    expect(planCascadeRemoval(withRoot, withRoot.slice(1))).toEqual({ removedIds: ['r'], rowIndices: [1, 0] })
+    expect(planCascadeRemoval(before, [{ id: null }])).toBeNull()
   })
 })

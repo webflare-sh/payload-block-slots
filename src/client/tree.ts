@@ -54,6 +54,12 @@ export type PendingDeepCopy = {
   insertAt: number
   rows: ReadonlyArray<Pick<CopiedRow, 'id' | 'blockType' | 'parent' | 'slot'>>
 }
+export type CascadeRemovalPlan = {
+  /** IDs of the rows that vanished between the two snapshots. */
+  removedIds: string[]
+  /** Indices (in the current rows) of the orphaned descendants, highest first so REMOVE_ROW stays valid. */
+  rowIndices: number[]
+}
 export type DeepCopyOutcome =
   | { status: 'waiting' }
   | { status: 'ready' }
@@ -350,4 +356,61 @@ export function createRowId(): string {
   globalThis.crypto.getRandomValues(bytes)
   const time = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0').slice(-8)
   return time + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Finds the descendants that lost their container when rows were removed between two snapshots of the rows.
+ * Only a pure removal counts: every current row must still be there in the same order and nothing new may
+ * have appeared. Moves, duplicates, form resets and reloads change IDs or order and are ignored, and
+ * rows that were already orphaned before are never touched.
+ */
+export function planCascadeRemoval(
+  previous: readonly Pick<TreeRow, 'id' | 'parent'>[],
+  current: readonly Pick<TreeRow, 'id' | 'parent'>[],
+): CascadeRemovalPlan | null {
+  if (previous.length === 0 || current.length === 0 || current.length >= previous.length) return null
+
+  const currentIds: string[] = []
+  for (const row of current) {
+    const id = normalize(row.id)
+    if (!id) return null
+    currentIds.push(id)
+  }
+  const previousIds = previous.map((row) => normalize(row.id))
+
+  let next = 0
+  for (const id of previousIds) {
+    if (next < currentIds.length && id === currentIds[next]) next++
+  }
+  if (next !== currentIds.length) return null
+
+  const currentSet = new Set(currentIds)
+  const removed = new Set<string>()
+  for (const id of previousIds) {
+    if (id && !currentSet.has(id)) removed.add(id)
+  }
+  if (removed.size === 0) return null
+  const removedIds = [...removed]
+
+  // Collect descendants by walking the parent references; the set keeps this safe against cycles.
+  const doomed = new Set(removed)
+  let grew = true
+  while (grew) {
+    grew = false
+    for (let i = 0; i < current.length; i++) {
+      const id = currentIds[i]!
+      const parent = normalize(current[i]!.parent)
+      if (!doomed.has(id) && parent && doomed.has(parent)) {
+        doomed.add(id)
+        grew = true
+      }
+    }
+  }
+
+  const rowIndices: number[] = []
+  currentIds.forEach((id, index) => {
+    if (doomed.has(id) && !removed.has(id)) rowIndices.push(index)
+  })
+  if (rowIndices.length === 0) return null
+  return { removedIds, rowIndices: rowIndices.sort((a, b) => b - a) }
 }

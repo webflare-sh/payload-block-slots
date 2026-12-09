@@ -31,6 +31,7 @@ import {
   canDropBlock,
   createRowId,
   planBlockMove,
+  planCascadeRemoval,
   planDeepCopy,
   resolveDeepCopy,
   type DropTarget,
@@ -489,6 +490,27 @@ export function BlockTree({ field, path: pathFromProps, readOnly, registry = {} 
       toast.error(translate(t, 'duplicateFailed'))
     }
   }, [rows, path, dispatchFields, t])
+
+  // Payload's native "Remove" cannot be intercepted, so a removed container is detected by comparing the row IDs
+  // with the previous render. Its descendants are removed in the same form state instead of becoming orphans.
+  // Only pure removals count (see planCascadeRemoval); the first render and anything else is just remembered.
+  const previousRowsRef = useRef<TreeRow[] | null>(null)
+  useEffect(() => {
+    const previous = previousRowsRef.current
+    previousRowsRef.current = rows
+    if (!previous || pendingDuplicateRef.current) return
+    const plan = planCascadeRemoval(previous, rows)
+    if (!plan) return
+    for (const rowIndex of plan.rowIndices) {
+      dispatchFields({ type: 'REMOVE_ROW', path, rowIndex })
+    }
+    setModified(true)
+    toast.info(
+      plan.rowIndices.length === 1
+        ? translate(t, 'removedWithChildrenOne')
+        : translate(t, 'removedWithChildrenMany', { count: plan.rowIndices.length }),
+    )
+  }, [rows, path, dispatchFields, setModified, t])
 
   const duplicateBlock = (index: number) => {
     if (pendingDuplicateRef.current) return
