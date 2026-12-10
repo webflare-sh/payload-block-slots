@@ -64,6 +64,43 @@ export type DeepCopyOutcome =
   | { status: 'waiting' }
   | { status: 'ready' }
   | { status: 'failed'; rollbackIndices: number[] }
+export type DropRect = {
+  top: number
+  bottom: number
+  left: number
+  right: number
+  width: number
+  height: number
+}
+export type DroppableNodeInfo =
+  | {
+      id: string
+      kind: 'block'
+      rowIndex: number
+      parent: string | null
+      slot: string | null
+      siblingIndex: number
+      depth: number
+      isSelfOrDescendant: boolean
+      containerId: string | null
+      isCollapsedContainer: boolean
+      rect: DropRect
+    }
+  | {
+      id: string
+      kind: 'slot'
+      parent: string | null
+      slot: string | null
+      childCount: number
+      depth: number
+      isSelfOrDescendant: boolean
+      rect: DropRect
+    }
+export type ResolvedDrop = {
+  overId: string
+  target: DropTarget | null
+  hoveredCollapsedContainerId: string | null
+}
 
 type IndexedRow = BlockTreeItem & { index: number }
 
@@ -413,4 +450,195 @@ export function planCascadeRemoval(
   })
   if (rowIndices.length === 0) return null
   return { removedIds, rowIndices: rowIndices.sort((a, b) => b - a) }
+}
+
+export function canInsertBlockType(
+  blocks: readonly BlockTreeItem[],
+  target: { parent: string | null; slot: string | null },
+  blockType: string,
+  registry: BlockSlotRegistry,
+): boolean {
+  if (target.parent === null ? target.slot !== null : !normalize(target.parent) || !normalize(target.slot)) {
+    return false
+  }
+  const insertedIndex = blocks.length
+  const next: BlockTreeItem[] = [...blocks, { blockType, parent: target.parent, slot: target.slot }]
+  const invalid = new Set(validateBlockTree(next, registry).map((e) => e.index))
+  if (invalid.has(insertedIndex)) return false
+  if (target.parent === null) return true
+
+  const byId = new Map<string, { index: number; parent: string | null }>()
+  blocks.forEach((b, index) => {
+    const id = normalize(b.id)
+    if (id && !byId.has(id)) byId.set(id, { index, parent: normalize(b.parent) })
+  })
+  for (let cur = byId.get(target.parent); cur; cur = cur.parent ? byId.get(cur.parent) : undefined) {
+    if (invalid.has(cur.index)) return false
+    if (!cur.parent) return true
+  }
+  return false
+}
+
+const maxSubtreeIndex = (node: BlockTreeNode<IndexedRow>): number => {
+  let max = node.block.index
+  for (const children of Object.values(node.slots)) {
+    for (const child of children) {
+      const childMax = maxSubtreeIndex(child)
+      if (childMax > max) max = childMax
+    }
+  }
+  return max
+}
+
+export function planBlockInsert(
+  blocks: readonly BlockTreeItem[],
+  target: DropTarget,
+  registry: BlockSlotRegistry,
+): number | null {
+  if (target.parent === null ? target.slot !== null : !normalize(target.parent) || !normalize(target.slot)) {
+    return null
+  }
+  const indexed: IndexedRow[] = blocks.map((b, index) => ({ ...b, index }))
+  const roots = buildBlockTree(indexed, registry)
+
+  if (target.parent === null) {
+    if (roots.length === 0) return blocks.length
+    if (target.index < roots.length) return roots[Math.max(0, target.index)]!.block.index
+    return maxSubtreeIndex(roots[roots.length - 1]!) + 1
+  }
+
+  const parentNode = findNode(roots, target.parent)
+  if (!parentNode) return null
+  const slotNames = getSlotNames(registry, parentNode.block.blockType)
+  const slotPos = slotNames.indexOf(target.slot)
+  if (slotPos === -1) return null
+
+  const targetList = parentNode.slots[target.slot] ?? []
+  if (target.index < targetList.length) return targetList[Math.max(0, target.index)]!.block.index
+  if (targetList.length > 0) return maxSubtreeIndex(targetList[targetList.length - 1]!) + 1
+
+  for (let i = slotPos - 1; i >= 0; i--) {
+    const prev = parentNode.slots[slotNames[i]!]
+    if (prev && prev.length > 0) return maxSubtreeIndex(prev[prev.length - 1]!) + 1
+  }
+  return parentNode.block.index + 1
+}
+
+/** Returns indices of the row and all its descendants by parent chain, highest first for sequential REMOVE_ROW. */
+export function planSubtreeRemoval(
+  blocks: readonly Pick<TreeRow, 'id' | 'parent'>[],
+  rowIndex: number,
+): number[] {
+  if (rowIndex < 0 || rowIndex >= blocks.length) return []
+  const indices = new Set<number>([rowIndex])
+  const rootId = normalize(blocks[rowIndex]?.id)
+  if (rootId) {
+    const doomed = new Set<string>([rootId])
+    let grew = true
+    while (grew) {
+      grew = false
+      for (let i = 0; i < blocks.length; i++) {
+        if (indices.has(i)) continue
+        const parent = normalize(blocks[i]?.parent)
+        if (parent && doomed.has(parent)) {
+          indices.add(i)
+          const id = normalize(blocks[i]?.id)
+          if (id) doomed.add(id)
+          grew = true
+        }
+      }
+    }
+  }
+  return [...indices].sort((a, b) => b - a)
+}
+
+export function getDescendantIndices(
+  blocks: readonly Pick<TreeRow, 'id' | 'parent'>[],
+  rowIndex: number,
+): Set<number> {
+  return new Set(planSubtreeRemoval(blocks, rowIndex))
+}
+
+const containsPoint = (rect: DropRect, point: { x: number; y: number }): boolean =>
+  point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom
+
+export function resolvePointerDropTarget(
+  point: { x: number; y: number },
+  droppables: readonly DroppableNodeInfo[],
+  blocks: readonly BlockTreeItem[],
+  activeIndex: number,
+  registry: BlockSlotRegistry,
+): ResolvedDrop | null {
+  const hits = droppables.filter((node) => containsPoint(node.rect, point))
+  if (hits.length === 0) return null
+
+  hits.sort((a, b) => {
+    if (b.depth !== a.depth) return b.depth - a.depth
+    if (a.kind !== b.kind) return a.kind === 'block' ? -1 : 1
+    return a.rect.width * a.rect.height - b.rect.width * b.rect.height
+  })
+
+  for (const hit of hits) {
+    if (hit.isSelfOrDescendant) {
+      return { overId: hit.id, target: null, hoveredCollapsedContainerId: null }
+    }
+
+    if (hit.kind === 'block') {
+      let collapsedId: string | null = null
+      if (hit.isCollapsedContainer && hit.containerId) {
+        const blockType = blocks[hit.rowIndex]?.blockType
+        if (
+          blockType &&
+          getSlotNames(registry, blockType).some((slotName) =>
+            canDropBlock(blocks, activeIndex, { parent: hit.containerId!, slot: slotName, index: 0 }, registry),
+          )
+        ) {
+          collapsedId = hit.containerId
+        }
+      }
+
+      const before = point.y < hit.rect.top + hit.rect.height / 2
+      const index = before ? hit.siblingIndex : hit.siblingIndex + 1
+      const candidate: DropTarget =
+        hit.parent === null
+          ? { parent: null, slot: null, index }
+          : { parent: hit.parent, slot: hit.slot!, index }
+
+      if (canDropBlock(blocks, activeIndex, candidate, registry)) {
+        const isMove = planBlockMove(blocks, activeIndex, candidate, registry) !== null
+        return { overId: hit.id, target: isMove ? candidate : null, hoveredCollapsedContainerId: collapsedId }
+      }
+      if (collapsedId) {
+        return { overId: hit.id, target: null, hoveredCollapsedContainerId: collapsedId }
+      }
+      continue
+    }
+
+    const siblings = droppables
+      .filter(
+        (d): d is Extract<DroppableNodeInfo, { kind: 'block' }> =>
+          d.kind === 'block' && d.parent === hit.parent && d.slot === hit.slot,
+      )
+      .sort((a, b) => a.siblingIndex - b.siblingIndex)
+
+    let index = siblings.length
+    for (const sib of siblings) {
+      if (point.y < sib.rect.top + sib.rect.height / 2) {
+        index = sib.siblingIndex
+        break
+      }
+    }
+
+    const candidate: DropTarget =
+      hit.parent === null
+        ? { parent: null, slot: null, index }
+        : { parent: hit.parent, slot: hit.slot!, index }
+
+    if (canDropBlock(blocks, activeIndex, candidate, registry)) {
+      const isMove = planBlockMove(blocks, activeIndex, candidate, registry) !== null
+      return { overId: hit.id, target: isMove ? candidate : null, hoveredCollapsedContainerId: null }
+    }
+  }
+
+  return null
 }

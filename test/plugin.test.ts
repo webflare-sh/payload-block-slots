@@ -171,11 +171,10 @@ describe('blockSlotsPlugin config transformation', () => {
     const inlineCard = contentField.blocks[3] as Block
     expect(fieldNames(inlineCard.fields)).toEqual(['title', 'parent', 'slot'])
 
-    // Target field admin + hooks appended, not replaced
-    expect(contentField.admin?.isSortable).toBe(false)
-    expect(contentField.admin?.components?.beforeInput).toHaveLength(2)
-    expect(contentField.admin?.components?.beforeInput?.[0]).toBe('/existing/BeforeInput')
-    const clientEntry = contentField.admin?.components?.beforeInput?.[1] as {
+    // Target field sets custom Field component while preserving existing admin props and beforeInput
+    expect(contentField.admin?.isSortable).toBe(true)
+    expect(contentField.admin?.components?.beforeInput).toEqual(['/existing/BeforeInput'])
+    const clientEntry = contentField.admin?.components?.Field as {
       path: string
       clientProps: { registry: Record<string, unknown> }
     }
@@ -198,11 +197,11 @@ describe('blockSlotsPlugin config transformation', () => {
 
     // Untouched fields (no slot-declaring blocks, and opted-out field)
     expect(plainField.admin?.isSortable).toBeUndefined()
-    expect(plainField.admin?.components?.beforeInput).toBeUndefined()
+    expect(plainField.admin?.components?.Field).toBeUndefined()
     expect(plainField.hooks).toBeUndefined()
 
     expect(optedOutField.admin?.isSortable).toBeUndefined()
-    expect(optedOutField.admin?.components?.beforeInput).toBeUndefined()
+    expect(optedOutField.admin?.components?.Field).toBeUndefined()
     expect(optedOutField.hooks).toBeUndefined()
     const inlinePlain = optedOutField.blocks[1] as Block
     expect(fieldNames(inlinePlain.fields)).toEqual(['body'])
@@ -320,13 +319,16 @@ describe('blockSlotsPlugin config transformation', () => {
       'nestedInInlineBlock',
     ]) {
       const f = findBlocksField(nestedCol.fields, name)
-      expect(f?.admin?.isSortable).toBe(false)
-      expect(f?.admin?.components?.beforeInput).toHaveLength(1)
+      expect((f?.admin?.components?.Field as { path: string } | undefined)?.path).toBe(
+        '@webflare/payload-block-slots/client#BlockTree',
+      )
     }
 
     const outWrapper = output.blocks!.find((b) => b.slug === 'wrapper')!
     const inConfigWrapper = findBlocksField(outWrapper.fields, 'nestedInConfigBlock')
-    expect(inConfigWrapper?.admin?.isSortable).toBe(false)
+    expect((inConfigWrapper?.admin?.components?.Field as { path: string } | undefined)?.path).toBe(
+      '@webflare/payload-block-slots/client#BlockTree',
+    )
     // wrapper itself is not inside a target field, so it does not get parent/slot
     expect(fieldNames(outWrapper.fields)).toEqual(['nestedInConfigBlock'])
   })

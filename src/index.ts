@@ -187,16 +187,12 @@ function transformBlocksField(
     blocks: blocksChanged ? nextBlocks : field.blocks,
     admin: {
       ...field.admin,
-      isSortable: false,
       components: {
         ...field.admin?.components,
-        beforeInput: [
-          ...(field.admin?.components?.beforeInput ?? []),
-          {
-            path: CLIENT_COMPONENT_PATH,
-            clientProps: { registry: ctx.registry },
-          },
-        ],
+        Field: field.admin?.components?.Field ?? {
+          path: CLIENT_COMPONENT_PATH,
+          clientProps: { registry: ctx.registry },
+        },
       },
     },
     hooks: {

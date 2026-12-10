@@ -29,6 +29,7 @@ export const translations = {
       removedWithChildrenMany: 'Container and {{count}} nested blocks removed.',
       errorsHeading: 'Block structure has errors:',
       dragHandle: 'Drag block {{position}} ({{block}})',
+      addToSlot: 'Add block to “{{slot}}”',
     },
   },
   de: {
@@ -59,6 +60,7 @@ export const translations = {
       removedWithChildrenMany: 'Container und {{count}} Unterblöcke entfernt.',
       errorsHeading: 'Die Blockstruktur hat Fehler:',
       dragHandle: 'Block {{position}} ({{block}}) ziehen',
+      addToSlot: 'Block zu „{{slot}}“ hinzufügen',
     },
   },
 } as const

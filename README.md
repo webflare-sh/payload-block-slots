@@ -157,15 +157,13 @@ Error codes from `validateBlockTree`:
 | `slotOnly` | A block with `placement: 'slotOnly'` is placed at top level. |
 | `cycle` | The block references itself directly or through its parent chain. |
 
-## Admin tree
+## Admin UI
 
-On every target `blocks` field, the plugin sets `admin.isSortable = false` on the standard list and adds `BlockTree` to `admin.components.beforeInput`.
+On every target `blocks` field, the plugin sets `admin.components.Field` to `BlockTree` (unless the field already defines a custom `Field` component), preserving existing `beforeInput`, `afterInput`, `Label`, `Description`, `Error`, and `isSortable` settings.
 
-The tree view lets editors drag blocks between top level and slots, reorder siblings in preorder, inspect validation errors inline, and recover orphaned or invalid blocks via the detached-blocks area ("Move to top level" when top-level placement is valid).
+Each block renders once as a native Payload collapsible row containing its own fields and any declared slots directly inside its body. Every slot and the top level provide slot-filtered **+ Add block** buttons (`BlocksDrawer`) respecting `accepts`, `placement`, and `blocksFilterOptions`, and editors can drag and drop blocks directly between slots and top level with pointer-based drop indicators, a compact drag overlay, and hover auto-expansion of collapsed containers.
 
-Each valid container block in the tree also has a **Duplicate with children** button that copies the block together with all its descendants, including unsaved edits (fresh IDs, `parent` references pointing at the copies, preserved sibling and slot order). The copies are added like newly added blocks, so Payload renders their fields (for example rich text editors) from the copied values instead of reusing rendered components. If the added rows do not match the plan, only the new copies are removed again and an error toast is shown; existing blocks are never touched. Payload's native row **Duplicate** action in the standard blocks list copies only the single block, because a plugin cannot intercept it. Duplicating a whole document remaps all `parent` references automatically.
-
-Removing a container with Payload's native row **Remove** action also removes all of its descendants (nested containers included) and shows a short info toast, so no orphans are left behind. Only a pure removal triggers this; moves, duplicates, form resets and reloads do not, and blocks that were already orphaned in saved data are kept and shown in the detached-blocks area.
+Each block's row menu provides **Move up / Move down** within its sibling list, **Add below** in the same parent/slot, **Duplicate** (copying containers together with all descendants and unsaved edits via `ADD_ROW` so Payload renders server-backed fields such as rich text cleanly; failed copies roll back only the fresh copies), **Move to top level** (for nested or detached blocks when allowed), and **Remove** (removing a container together with all descendants and showing an info toast). Orphaned or invalid blocks appear in a dedicated recovery section where they can still be edited, moved, or removed. Duplicating a whole document remaps all `parent` references automatically.
 
 ## Frontend rendering
 
@@ -226,7 +224,7 @@ export function buildRenderBlockTree<T extends BlockTreeItem>(
 
 ### Vue / Nuxt example
 
-Recursive node renderer (`BlockNode.vue`):
+Recursive node renderer (`BlockNode.vue` — in Nuxt subdirectories such as `components/blocks/BlockNode.vue`, use the auto-imported prefixed name `<BlocksBlockNode>` for the recursive self-call):
 
 ```vue
 <script setup lang="ts">

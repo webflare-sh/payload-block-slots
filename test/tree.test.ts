@@ -9,15 +9,21 @@ import {
 import {
   buildAdminBlockTree,
   canDropBlock,
+  canInsertBlockType,
   buildCopiedRows,
   copyPlainData,
   createRowId,
+  getDescendantIndices,
+  planBlockInsert,
   planBlockMove,
   planCascadeRemoval,
   planDeepCopy,
+  planSubtreeRemoval,
   resolveDeepCopy,
+  resolvePointerDropTarget,
   type CopiedRow,
   type DeepCopyPlan,
+  type DroppableNodeInfo,
   type FormFieldStateLike,
   type PendingDeepCopy,
   type DropTarget,
@@ -661,5 +667,291 @@ describe('planCascadeRemoval', () => {
     const withRoot: R[] = [{ id: 'r' }, { id: 'a', parent: 'r' }, { id: 'b', parent: 'a' }]
     expect(planCascadeRemoval(withRoot, withRoot.slice(1))).toEqual({ removedIds: ['r'], rowIndices: [1, 0] })
     expect(planCascadeRemoval(before, [{ id: null }])).toBeNull()
+  })
+})
+
+describe('canInsertBlockType and planBlockInsert', () => {
+  const restrictedRegistry: BlockSlotRegistry = {
+    ...registry,
+    columns: { slots: { left: {}, right: { accepts: ['richText', 'card'] } } },
+  }
+
+  it('filters allowed block types for root and slots according to placement and accepts', () => {
+    const blocks: BlockTreeItem[] = [
+      { id: 'c1', blockType: 'columns' },
+      { id: 'orphan', blockType: 'stack', parent: 'missing', slot: 'left' },
+    ]
+    expect(canInsertBlockType(blocks, { parent: null, slot: null }, 'richText', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: null, slot: null }, 'banner', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: null, slot: null }, 'card', restrictedRegistry)).toBe(false)
+
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'left' }, 'richText', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'left' }, 'card', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'left' }, 'banner', restrictedRegistry)).toBe(false)
+
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'right' }, 'richText', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'right' }, 'card', restrictedRegistry)).toBe(true)
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'right' }, 'stats', restrictedRegistry)).toBe(false)
+    expect(canInsertBlockType(blocks, { parent: 'c1', slot: 'nope' }, 'richText', restrictedRegistry)).toBe(false)
+    expect(canInsertBlockType(blocks, { parent: 'orphan', slot: 'content' }, 'richText', restrictedRegistry)).toBe(false)
+  })
+
+  it('computes preorder flat insertion indices for root and nested slots', () => {
+    const blocks: BlockTreeItem[] = [
+      { id: 'c1', blockType: 'columns' },
+      { id: 's1', blockType: 'stack', parent: 'c1', slot: 'left' },
+      { id: 'g1', blockType: 'richText', parent: 's1', slot: 'content' },
+      { id: 'l2', blockType: 'stats', parent: 'c1', slot: 'left' },
+      { id: 'after', blockType: 'banner' },
+    ]
+
+    expect(planBlockInsert([], { parent: null, slot: null, index: 0 }, registry)).toBe(0)
+    expect(planBlockInsert(blocks, { parent: null, slot: null, index: 0 }, registry)).toBe(0)
+    expect(planBlockInsert(blocks, { parent: null, slot: null, index: 1 }, registry)).toBe(4)
+    expect(planBlockInsert(blocks, { parent: null, slot: null, index: 2 }, registry)).toBe(5)
+
+    // Inserting into left slot: start, after s1 (before l2), and end
+    expect(planBlockInsert(blocks, { parent: 'c1', slot: 'left', index: 0 }, registry)).toBe(1)
+    expect(planBlockInsert(blocks, { parent: 'c1', slot: 'left', index: 1 }, registry)).toBe(3)
+    expect(planBlockInsert(blocks, { parent: 'c1', slot: 'left', index: 2 }, registry)).toBe(4)
+
+    // Empty right slot inserts right after preceding non-empty left slot's subtree
+    expect(planBlockInsert(blocks, { parent: 'c1', slot: 'right', index: 0 }, registry)).toBe(4)
+
+    // Empty container inserts right after itself
+    expect(planBlockInsert([{ id: 'c1', blockType: 'columns' }], { parent: 'c1', slot: 'left', index: 0 }, registry)).toBe(1)
+    expect(planBlockInsert(blocks, { parent: 'missing', slot: 'left', index: 0 }, registry)).toBeNull()
+    expect(planBlockInsert(blocks, { parent: 'c1', slot: 'unknown', index: 0 }, registry)).toBeNull()
+  })
+})
+
+describe('planSubtreeRemoval and getDescendantIndices', () => {
+  const blocks: Pick<TreeRow, 'id' | 'parent'>[] = [
+    { id: 'c1', parent: null },
+    { id: 's1', parent: 'c1' },
+    { id: 'g1', parent: 's1' },
+    { id: 'l2', parent: 'c1' },
+    { id: 'solo', parent: null },
+  ]
+
+  it('collects a container and all nested descendants sorted highest index first', () => {
+    expect(planSubtreeRemoval(blocks, 0)).toEqual([3, 2, 1, 0])
+    expect(planSubtreeRemoval(blocks, 1)).toEqual([2, 1])
+    expect(planSubtreeRemoval(blocks, 4)).toEqual([4])
+    expect(planSubtreeRemoval(blocks, -1)).toEqual([])
+    expect(planSubtreeRemoval(blocks, 99)).toEqual([])
+    expect([...getDescendantIndices(blocks, 0)].sort((a, b) => a - b)).toEqual([0, 1, 2, 3])
+  })
+
+  it('handles parent cycles without looping forever', () => {
+    const cyclic = [
+      { id: 'a', parent: 'b' },
+      { id: 'b', parent: 'a' },
+      { id: 'c', parent: 'a' },
+    ]
+    expect(planSubtreeRemoval(cyclic, 0)).toEqual([2, 1, 0])
+  })
+})
+
+describe('resolvePointerDropTarget', () => {
+  const rect = (top: number, bottom: number, left = 0, right = 400) => ({
+    top,
+    bottom,
+    left,
+    right,
+    width: right - left,
+    height: bottom - top,
+  })
+
+  const blocks: BlockTreeItem[] = [
+    { id: 't1', blockType: 'richText' },
+    { id: 'c1', blockType: 'columns' },
+    { id: 'l1', blockType: 'stats', parent: 'c1', slot: 'left' },
+    { id: 'b1', blockType: 'banner' },
+    { id: 'k1', blockType: 'card', parent: 'c1', slot: 'right' },
+  ]
+
+  const makeDroppables = (activeIndex: number, collapsedC1 = false): DroppableNodeInfo[] => {
+    const dragged = getDescendantIndices(blocks, activeIndex)
+    const nodes: DroppableNodeInfo[] = [
+      {
+        id: 'slot:root',
+        kind: 'slot',
+        parent: null,
+        slot: null,
+        childCount: 3,
+        depth: -1,
+        isSelfOrDescendant: false,
+        rect: rect(0, 500),
+      },
+      {
+        id: 'block:0',
+        kind: 'block',
+        rowIndex: 0,
+        parent: null,
+        slot: null,
+        siblingIndex: 0,
+        depth: 0,
+        isSelfOrDescendant: dragged.has(0),
+        containerId: 't1',
+        isCollapsedContainer: false,
+        rect: rect(10, 90),
+      },
+      {
+        id: 'block:1',
+        kind: 'block',
+        rowIndex: 1,
+        parent: null,
+        slot: null,
+        siblingIndex: 1,
+        depth: 0,
+        isSelfOrDescendant: dragged.has(1),
+        containerId: 'c1',
+        isCollapsedContainer: collapsedC1,
+        rect: rect(100, collapsedC1 ? 144 : 340),
+      },
+      {
+        id: 'block:3',
+        kind: 'block',
+        rowIndex: 3,
+        parent: null,
+        slot: null,
+        siblingIndex: 2,
+        depth: 0,
+        isSelfOrDescendant: dragged.has(3),
+        containerId: 'b1',
+        isCollapsedContainer: false,
+        rect: rect(360, 420),
+      },
+    ]
+    if (!collapsedC1) {
+      nodes.push(
+        {
+          id: 'slot:c1:left',
+          kind: 'slot',
+          parent: 'c1',
+          slot: 'left',
+          childCount: 1,
+          depth: 1,
+          isSelfOrDescendant: dragged.has(1),
+          rect: rect(150, 240, 12, 388),
+        },
+        {
+          id: 'block:2',
+          kind: 'block',
+          rowIndex: 2,
+          parent: 'c1',
+          slot: 'left',
+          siblingIndex: 0,
+          depth: 2,
+          isSelfOrDescendant: dragged.has(2),
+          containerId: 'l1',
+          isCollapsedContainer: false,
+          rect: rect(170, 220, 20, 380),
+        },
+        {
+          id: 'slot:c1:right',
+          kind: 'slot',
+          parent: 'c1',
+          slot: 'right',
+          childCount: 1,
+          depth: 1,
+          isSelfOrDescendant: dragged.has(1),
+          rect: rect(250, 330, 12, 388),
+        },
+      )
+    }
+    return nodes
+  }
+
+  it('resolves top/bottom halves of blocks, gaps without flicker, and nested slots by depth', () => {
+    // Dragging t1 (index 0)
+    const droppables = makeDroppables(0)
+
+    // Hovering over self returns no target (blocks falling through to root)
+    expect(resolvePointerDropTarget({ x: 100, y: 50 }, droppables, blocks, 0, registry)).toEqual({
+      overId: 'block:0',
+      target: null,
+      hoveredCollapsedContainerId: null,
+    })
+
+    // Upper half of block:2 inside c1.left -> insert before l1 in c1.left
+    expect(resolvePointerDropTarget({ x: 100, y: 180 }, droppables, blocks, 0, registry)?.target).toEqual({
+      parent: 'c1',
+      slot: 'left',
+      index: 0,
+    })
+
+    // Lower half of block:2 inside c1.left -> insert after l1 in c1.left
+    expect(resolvePointerDropTarget({ x: 100, y: 210 }, droppables, blocks, 0, registry)?.target).toEqual({
+      parent: 'c1',
+      slot: 'left',
+      index: 1,
+    })
+
+    // Empty lower padding of slot:c1:left (y=235) -> still index 1 (no jump)
+    expect(resolvePointerDropTarget({ x: 100, y: 235 }, droppables, blocks, 0, registry)?.target).toEqual({
+      parent: 'c1',
+      slot: 'left',
+      index: 1,
+    })
+
+    // Gap between c1 (bottom 340) and b1 (top 360) -> root index 2
+    expect(resolvePointerDropTarget({ x: 100, y: 350 }, droppables, blocks, 0, registry)?.target).toEqual({
+      parent: null,
+      slot: null,
+      index: 2,
+    })
+
+    // Below last root block -> root index 3
+    expect(resolvePointerDropTarget({ x: 100, y: 450 }, droppables, blocks, 0, registry)?.target).toEqual({
+      parent: null,
+      slot: null,
+      index: 3,
+    })
+  })
+
+  it('lets topLevel blocks pass over disallowed slots to target the outer container', () => {
+    // Dragging b1 (banner, topLevel only, index 3) over c1.left falls through to block:1 (c1)
+    const droppables = makeDroppables(3)
+    const resolved = resolvePointerDropTarget({ x: 100, y: 180 }, droppables, blocks, 3, registry)
+    expect(resolved).toEqual({
+      overId: 'block:1',
+      target: { parent: null, slot: null, index: 1 },
+      hoveredCollapsedContainerId: null,
+    })
+  })
+
+  it('prevents dropping a container into itself or its own slots', () => {
+    const droppables = makeDroppables(1)
+    expect(resolvePointerDropTarget({ x: 100, y: 180 }, droppables, blocks, 1, registry)).toEqual({
+      overId: 'block:2',
+      target: null,
+      hoveredCollapsedContainerId: null,
+    })
+    expect(resolvePointerDropTarget({ x: 100, y: 280 }, droppables, blocks, 1, registry)).toEqual({
+      overId: 'slot:c1:right',
+      target: null,
+      hoveredCollapsedContainerId: null,
+    })
+  })
+
+  it('reports hoveredCollapsedContainerId when hovering a collapsed container that accepts the dragged block', () => {
+    // Dragging t1 (index 0) over collapsed c1
+    const droppables = makeDroppables(0, true)
+    const resolved = resolvePointerDropTarget({ x: 100, y: 130 }, droppables, blocks, 0, registry)
+    expect(resolved).toEqual({
+      overId: 'block:1',
+      target: { parent: null, slot: null, index: 2 },
+      hoveredCollapsedContainerId: 'c1',
+    })
+
+    // Dragging k1 (slotOnly card, index 4) over collapsed c1: cannot drop at root, still triggers auto-expand
+    const slotOnlyDroppables = makeDroppables(4, true)
+    expect(resolvePointerDropTarget({ x: 100, y: 120 }, slotOnlyDroppables, blocks, 4, registry)).toEqual({
+      overId: 'block:1',
+      target: null,
+      hoveredCollapsedContainerId: 'c1',
+    })
   })
 })
